@@ -147,6 +147,7 @@ struct DmaTag {
     void deferRecycling() { ++deferCount; }
 };
 struct iwx_dma_info { void *vaddr = nullptr; bus_addr_t paddr = 0; size_t size = 0; };
+#include <BssAmsdu.hpp>
 struct iwx_tx_data { bus_addr_t cmd_paddr = 0; void *map = nullptr; };
 struct iwx_tx_ring {
     int qid = IWX_INVALID_QUEUE;
@@ -154,6 +155,7 @@ struct iwx_tx_ring {
     int queued = 0;
     int cur = 0;
     int tail = 0;
+    uint32_t map_size = 0;
     iwx_dma_info desc_dma, bc_tbl, cmd_dma;
     iwx_tfh_tfd *desc = nullptr;
     iwx_device_cmd *cmd = nullptr;
@@ -187,6 +189,8 @@ static bool isPeerStation(unsigned s) { return s >= 3 && s <= 11; }
 }
 
 static bool awdlCoexTx = true, awdlCoexData = false, awdlStopping = false, awdlUnassoc = false;
+static bool bssAmsduTx = false;
+static uint32_t bssAmsduTxMapSize = 0, bssAmsduTxMapFallback = 0;
 static inline bool awdlCoexStateReady(const ieee80211com *ic) {
     return ic->ic_state == IEEE80211_S_RUN || (awdlUnassoc && ic->ic_state == IEEE80211_S_SCAN);
 }
@@ -527,5 +531,5 @@ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-tvqm-") as directory:
     src.write_text(program)
     out = Path(directory) / "test"
     subprocess.run(["xcrun", "clang++", "-std=c++14", "-fsanitize=address,undefined",
-                    "-I" + str(root / "itlwm/hal_iwx"), str(src), "-o", str(out)], check=True)
+                    "-I" + str(root / "include"), "-I" + str(root / "itlwm/hal_iwx"), str(src), "-o", str(out)], check=True)
     subprocess.run([str(out)], check=True)
