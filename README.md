@@ -1,3 +1,5 @@
+> **HP ProBook 4 G1i branch.** This branch (`hp-probook-4-g1i`) carries Wi-Fi/Bluetooth fixes for the HP ProBook 4 G1i on top of upstream 0.7.0-beta.4. See [HP-PROBOOK.md](HP-PROBOOK.md) and https://github.com/bangmaple/HP-PROBOOK-4-G1i-HACKINTOSH. Upstream: https://github.com/retropineaple/ForbiddenItlwm
+
 <p align="center"><img src="docs/images/icon-512.png" alt="ForbiddenItlwm logo" width="180"></p>
 
 <h1 align="center">ForbiddenItlwm</h1>
