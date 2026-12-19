@@ -147,6 +147,7 @@ static void iwx_bz_record_pci_irq_mode(struct iwx_softc *sc, bool before_fw)
 #include <AWDLFrameParser.hpp>
 #include <AWDLFrameBuilder.hpp>
 #include <WCLScanDiag.hpp>
+#include <ItlBtCoex.hpp>
 #include <AWDLProbePolicy.hpp>
 #include <AWDLObservation.hpp>
 #include <AWDLPeerProbe.hpp>
@@ -974,14 +975,77 @@ static inline bool itlGuard() { return (itlAuditBits() & kItlAuditSleepGuard) &&
 // For AirportItlwmV2.cpp (the AW-start timer lives there).
 bool itlAuditSleepGuardOn() { return itlAuditBits() & kItlAuditSleepGuard; }
 void itlAuditNoteGuardIdle() { ++itlAuditGuardIdles; }
+// wifi-btcoex-20261220: Bluetooth coexistence per link, Linux iwlmvm's rules for AX210-family firmware
+// (include/ItlBtCoex.hpp). The firmware's BT_PROFILE_NOTIFICATION (0xce) was dropped as "unhandled"; now its activity
+// grading drives (a) the station's SMPS on 2.4 GHz (HT SM Power Save action frame + PHY receive chains) and (b) the
+// antenna of host-rated 2.4 GHz frames (antenna B, the one not shared with Bluetooth, while Bluetooth traffic is high).
+static ItlBtCoex::Notif itlBtNotif;
+static uint32_t itlBtNotifs, itlBtGradingChanges, itlBtSmpsFrames, itlBtSmpsFrameErrors, itlBtSmpsApplies,
+    itlBtSmpsPhyErrors, itlBtAntB;
+// What the AP was last told and what the station's PHY uses, for this association only (node + association id).
+static ItlBtCoex::Smps itlBtSmpsSent = ItlBtCoex::Smps::Off;
+static const void *itlBtSmpsNode;
+static uint16_t itlBtSmpsAid;
+static bool itlBtNoDiversity;   // set by iwx_phy_ctxt_cmd for the command being built
+
+static bool itlBtSmpsIsCurrent(const struct ieee80211com *ic)
+{
+    const struct ieee80211_node *ni = ic->ic_bss;
+    return ni && ni == itlBtSmpsNode && ni->ni_associd && ni->ni_associd == itlBtSmpsAid;
+}
+
+static ItlBtCoex::Smps itlBtSmpsDesired(struct iwx_softc *sc)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
+    if (!in || ic->ic_opmode != IEEE80211_M_STA || ic->ic_state != IEEE80211_S_RUN || !in->in_ni.ni_associd ||
+        !(in->in_ni.ni_flags & IEEE80211_NODE_HT) || in->in_ni.ni_chan == IEEE80211_CHAN_ANYC)
+        return ItlBtCoex::Smps::Off;
+    const bool rrc = in->in_phyctxt && in->in_phyctxt->id < 8 && (itlBtNotif.rrcStatus & (1u << in->in_phyctxt->id));
+    return ItlBtCoex::smpsFor(IEEE80211_IS_CHAN_2GHZ(in->in_ni.ni_chan), true, le32toh(itlBtNotif.activityGrading),
+                              isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_COEX_SCHEMA_2), rrc);
+}
+
+// The SMPS mode the station's PHY context gets: the one the AP was told, for this association only.
+static ItlBtCoex::Smps itlBtSmpsForPhy(struct iwx_softc *sc, const struct iwx_phy_ctxt *ctxt)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    if (!ctxt || !ic->ic_bss || ((struct iwx_node *)ic->ic_bss)->in_phyctxt != ctxt || !itlBtSmpsIsCurrent(ic) ||
+        !ctxt->channel || !IEEE80211_IS_CHAN_2GHZ(ctxt->channel))
+        return ItlBtCoex::Smps::Off;
+    return itlBtSmpsSent;
+}
+
+static int itlBtSendSmps(struct ieee80211com *ic, ItlBtCoex::Smps mode);   // after ieee80211_priv.h
+
+static bool itlBtCoexSerialize(void *, void *, OSSerialize *serializer)
+{
+    char text[400];
+    snprintf(text, sizeof(text),
+             "notifs %u (grading changes %u); last: grading %u, lut primary %u secondary %u, ttc 0x%x rrc 0x%x, "
+             "ci %u, wifi loss low/mid-high RSSI %u/%u %%; smps told AP %s (frames %u, errors %u, applies %u, "
+             "phy errors %u); 2.4 GHz host-rated frames on antenna B %u",
+             itlBtNotifs, itlBtGradingChanges, le32toh(itlBtNotif.activityGrading),
+             le32toh(itlBtNotif.primaryChLut), le32toh(itlBtNotif.secondaryChLut), itlBtNotif.ttcStatus,
+             itlBtNotif.rrcStatus, le32toh(itlBtNotif.ciCompliance), itlBtNotif.wifiLossLowRssi,
+             itlBtNotif.wifiLossMidHighRssi, ItlBtCoex::smpsName(itlBtSmpsSent), itlBtSmpsFrames,
+             itlBtSmpsFrameErrors, itlBtSmpsApplies, itlBtSmpsPhyErrors, itlBtAntB);
+    OSString *str = OSString::withCString(text);
+    if (!str)
+        return false;
+    const bool ok = str->serialize(serializer);
+    str->release();
+    return ok;
+}
 // ITLAudit (registry root, live): what itlaudit selected and what each part did. Read-only.
 #ifdef AIRPORT_WCL
 extern uint32_t itlRoamScans, itlRoamTriggers;   // ieee80211_node.c
+extern uint32_t itlBandChecks, itlBandSteers;   // ieee80211_node.c, wifi-btcoex
 extern int itlRoamLast[4];
 #endif
 static bool itlAuditSerialize(void *, void *, OSSerialize *serializer)
 {
-    char text[2000];
+    char text[2400];   // wifi-btcoex: the roam part grew
     snprintf(text, sizeof(text),
              "itlaudit 0x%x (sleepguard %d pollfix %d rxtrim %d psm %d psmawdl %d aspm %d sleeppg %d amsdurx %d "
              "ethwin %d); router A-MSDU subframes %u max idx %u; wired link %d (checks %u, changes %u), AWDL windows "
@@ -990,6 +1054,7 @@ static bool itlAuditSerialize(void *, void *, OSSerialize *serializer)
              "sleep-pg runs %u fails %u"
 #ifdef AIRPORT_WCL
              "; roam %d: roam scans %u, leaves for a stronger node %u (last: RSSI %d -> %d dB, ch %d -> %d)"
+             ", 2.4 GHz band checks %u, leaves for 5 GHz %u"
 #endif
              "; demandwin %d: awdl0 frames %u, peer traffic registrations %u, periods %u, open ticks %u, now %d"
              "; nekorx %d: filter %s (MAC sends %u, resends %u, router trips %u), phy releases %u restores %u "
@@ -1011,7 +1076,7 @@ static bool itlAuditSerialize(void *, void *, OSSerialize *serializer)
              itlAuditSleepPgFails
 #ifdef AIRPORT_WCL
              , !!(itlAudit & kItlAuditRoam), itlRoamScans, itlRoamTriggers, itlRoamLast[0], itlRoamLast[1],
-             itlRoamLast[2], itlRoamLast[3]
+             itlRoamLast[2], itlRoamLast[3], itlBandChecks, itlBandSteers
 #endif
              , !!(itlAudit & kItlAuditDemandWin), itlDemandCount[0], itlDemandCount[1], itlDemandStarts,
              itlDemandOpenTicks, int(itlDemandOpen)
@@ -7219,8 +7284,36 @@ iwx_chan_ctxt_task(void *arg)
         return;
     }
     
+    // wifi-btcoex: SMPS for Bluetooth (mac80211 order: tell the AP before narrowing our receive chains, widen them
+    // before telling it MIMO is back). iwx_phy_ctxt_cmd takes the chains from itlBtSmpsSent.
+    if (!itlBtSmpsIsCurrent(ic)) {
+        itlBtSmpsSent = ItlBtCoex::Smps::Off;
+        itlBtSmpsNode = ic->ic_bss;
+        itlBtSmpsAid = ic->ic_bss->ni_associd;
+    }
+    const ItlBtCoex::Smps smpsWant = itlBtSmpsDesired(sc);
+    const ItlBtCoex::Smps smpsWas = itlBtSmpsSent;
+    if (smpsWant != smpsWas) {
+        ++itlBtSmpsApplies;
+        if (smpsWant != ItlBtCoex::Smps::Off) {
+            const int serr = itlBtSendSmps(ic, smpsWant);
+            ++(serr ? itlBtSmpsFrameErrors : itlBtSmpsFrames);
+            if (!serr)
+                itlBtSmpsSent = smpsWant;
+        } else {
+            itlBtSmpsSent = smpsWant;   // chains back first; the frame follows the PHY update
+        }
+    }
     err = that->iwx_phy_ctxt_update(sc, in->in_phyctxt,
                                     in->in_phyctxt->channel, chains, chains, 0);
+    if (smpsWant != smpsWas) {
+        if (err)
+            ++itlBtSmpsPhyErrors;
+        if (smpsWant == ItlBtCoex::Smps::Off) {
+            const int serr = itlBtSendSmps(ic, smpsWant);
+            ++(serr ? itlBtSmpsFrameErrors : itlBtSmpsFrames);
+        }
+    }
     if (err) {
         XYLog("%s: failed to update PHY (error %d)\n",
               __FUNCTION__, err);
@@ -18240,7 +18333,7 @@ iwx_phy_ctxt_cmd_v3(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
      * between the two antennas is sufficiently different to impact
      * performance.
      */
-    if (active_cnt == 1 && iwx_num_of_ant(iwx_fw_valid_rx_ant(sc)) != 1) {
+    if (active_cnt == 1 && iwx_num_of_ant(iwx_fw_valid_rx_ant(sc)) != 1 && !itlBtNoDiversity) {   // wifi-btcoex: not under BT static SMPS
         idle_cnt = 2;
         active_cnt = 2;
     }
@@ -18425,6 +18518,12 @@ iwx_phy_ctxt_cmd(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
         d.width = iwx_get_channel_width(ic, chan);
         d.pos = iwx_get_ctrl_pos(ic, chan);
         d.us = awdlUptimeUS();
+    }
+    {   // wifi-btcoex: the station's receive chains follow the SMPS mode the AP was told (Linux/mac80211 smps chains)
+        bool diversity = true;
+        if (action != IWX_FW_CTXT_ACTION_REMOVE)
+            ItlBtCoex::chainsFor(itlBtSmpsForPhy(sc, ctxt), chains_static, chains_dynamic, diversity);
+        itlBtNoDiversity = !diversity;
     }
     const uint8_t phy_ver = iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP,
                                                 IWX_PHY_CONTEXT_CMD);
@@ -18839,6 +18938,16 @@ uint32_t ItlIwx::
 iwx_get_tx_ant(struct iwx_softc *sc, struct ieee80211_node *ni,
                                const struct iwx_rate *rinfo, int type, struct ieee80211_frame *wh)
 {
+    // wifi-btcoex: Linux iwl_mvm_get_tx_ant, non-shared antenna (rf-gf .non_shared_ant = ANT_B) on 2.4 GHz while
+    // Bluetooth traffic is high.
+    if (ni && ni->ni_chan && ni->ni_chan != IEEE80211_CHAN_ANYC) {
+        const uint8_t ant = ItlBtCoex::txAntFor(IEEE80211_IS_CHAN_2GHZ(ni->ni_chan),
+                                                le32toh(itlBtNotif.activityGrading), iwx_fw_valid_tx_ant(sc), IWX_ANT_B);
+        if (ant) {
+            ++itlBtAntB;
+            return uint32_t(ant) << IWX_RATE_MCS_ANT_POS;
+        }
+    }
     return ((1 << sc->sc_mgmt_last_antenna_idx) << IWX_RATE_MCS_ANT_POS);
 }
 
@@ -25425,6 +25534,9 @@ iwx_run(struct iwx_softc *sc)
               DEVNAME(sc), err);
         return err;
     }
+    // wifi-btcoex: Bluetooth may already be streaming; the firmware only notifies changes.
+    if (le32toh(itlBtNotif.activityGrading) >= ItlBtCoex::kLowTraffic && IEEE80211_IS_CHAN_2GHZ(in->in_ni.ni_chan))
+        iwx_add_task(sc, systq, &sc->chan_ctxt_task);
     // Listener restoration follows the RUN commit in iwx_newstate_task: until
     // then the station transition still excludes the periodic coex cycle task.
     return 0;
@@ -28496,6 +28608,29 @@ static int awdlNarrow24SendOmn(struct ieee80211com *ic, uint8_t width, unsigned 
     if (mbuf_getpacket(MBUF_DONTWAIT, &m) || !m)
         return ENOMEM;
     const size_t n = ItlAWDL::buildOmnBody24(static_cast<uint8_t *>(mbuf_data(m)), mbuf_maxlen(m), width, nss);
+    if (!n) {
+        mbuf_freem(m);
+        return EINVAL;
+    }
+    mbuf_setlen(m, n);
+    mbuf_pkthdr_setlen(m, n);
+    ieee80211_ref_node(ni);
+    const int err = ieee80211_mgmt_output(IC2IFP(ic), ni, m, IEEE80211_FC0_SUBTYPE_ACTION);
+    if (err)
+        ieee80211_release_node(ic, ni);
+    return err;
+}
+
+// wifi-btcoex: HT SM Power Save action frame to the AP (same path as awdlNarrow24SendOmn).
+static int itlBtSendSmps(struct ieee80211com *ic, ItlBtCoex::Smps mode)
+{
+    struct ieee80211_node *ni = ic->ic_bss;
+    if (!ni)
+        return EINVAL;
+    mbuf_t m = nullptr;
+    if (mbuf_getpacket(MBUF_DONTWAIT, &m) || !m)
+        return ENOMEM;
+    const size_t n = ItlBtCoex::buildSmpsBody(static_cast<uint8_t *>(mbuf_data(m)), mbuf_maxlen(m), mode);
     if (!n) {
         mbuf_freem(m);
         return EINVAL;
@@ -33123,6 +33258,22 @@ sc->sc_uc.uc_lmac_error_event_table[0] = le32toh(
                 break;
             }
                 
+            case IWX_BT_PROFILE_NOTIFICATION: {   // wifi-btcoex: Linux iwl_mvm_rx_bt_coex_old_notif
+                if (!IWX_NOTIF_FITS(pkt, ItlBtCoex::Notif))
+                    break;
+                ItlBtCoex::Notif *notif;
+                SYNC_RESP_STRUCT(notif, pkt, ItlBtCoex::Notif *);
+                if (notif->activityGrading != itlBtNotif.activityGrading)
+                    ++itlBtGradingChanges;
+                memcpy(&itlBtNotif, notif, sizeof(itlBtNotif));
+                ++itlBtNotifs;
+                // iwl_mvm_bt_coex_notif_handle -> iwl_mvm_update_smps: the station PHY task applies it.
+                const bool current = itlBtSmpsIsCurrent(&sc->sc_ic);
+                if (itlBtSmpsDesired(sc) != (current ? itlBtSmpsSent : ItlBtCoex::Smps::Off))
+                    iwx_add_task(sc, systq, &sc->chan_ctxt_task);
+                break;
+            }
+
             case IWX_DTS_MEASUREMENT_NOTIFICATION:
             case IWX_WIDE_ID(IWX_PHY_OPS_GROUP,
                              IWX_DTS_MEASUREMENT_NOTIF_WIDE):
@@ -36207,6 +36358,10 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
             (void)itlAuditBits();
             if (OSSerializer *live = OSSerializer::forTarget(nullptr, itlAuditSerialize)) {
                 IORegistryEntry::getRegistryRoot()->setProperty("ITLAudit", live);
+                live->release();
+            }
+            if (OSSerializer *live = OSSerializer::forTarget(nullptr, itlBtCoexSerialize)) {
+                IORegistryEntry::getRegistryRoot()->setProperty("ITLBtCoex", live);
                 live->release();
             }
         }

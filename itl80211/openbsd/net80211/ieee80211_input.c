@@ -67,6 +67,7 @@
 
 #include <net80211/ieee80211_var.h>
 #include <net80211/ieee80211_priv.h>
+#include <ItlBandSteer.h>
 
 mbuf_t ieee80211_input_hwdecrypt(struct ieee80211com *,
                                  struct ieee80211_node *, mbuf_t,
@@ -447,9 +448,18 @@ ieee80211_inputm(struct _ifnet *ifp, mbuf_t m, struct ieee80211_node *ni,
         
         if (ic->ic_state == IEEE80211_S_RUN && ic->ic_bgscan_start) {
             /* Cancel or start background scan based on RSSI. */
-            if ((*ic->ic_node_checkrssi)(ic, ni))
+            if ((*ic->ic_node_checkrssi)(ic, ni)) {
+#ifdef AIRPORT_WCL
+                /* wifi-btcoex 0x200: a good 2.4 GHz link still checks for the network's 5 GHz node now and then. */
+                if (ic->ic_roam_reconnect && (ic->ic_flags & IEEE80211_F_DESBSSID) &&
+                    ni == ic->ic_bss && IEEE80211_IS_CHAN_2GHZ(ni->ni_chan)) {
+                    if (!timeout_pending(&ic->ic_bgscan_timeout) &&
+                        (ic->ic_flags & IEEE80211_F_BGSCAN) == 0)
+                        timeout_add_msec(&ic->ic_bgscan_timeout, itl_steer_arm_ms(ic->ic_band_steer_ms));
+                } else
+#endif
                 timeout_del(&ic->ic_bgscan_timeout);
-            else if (!timeout_pending(&ic->ic_bgscan_timeout) &&
+            } else if (!timeout_pending(&ic->ic_bgscan_timeout) &&
                      (ic->ic_flags & IEEE80211_F_BGSCAN) == 0 &&
                      ((ic->ic_flags & IEEE80211_F_DESBSSID) == 0
 #ifdef AIRPORT_WCL

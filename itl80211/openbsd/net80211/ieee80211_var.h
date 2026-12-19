@@ -475,6 +475,8 @@ struct ieee80211com {
     // wifiperf3 itlaudit 0x200 "roam": background-scan while joined to a pinned BSSID, and leave for a
     // clearly stronger BSS of the same network so macOS's join manager rejoins there (mesh nodes).
     bool ic_roam_reconnect;
+    // wifi-btcoex-20261220: band check interval while on 2.4 GHz with a good signal (include/ItlBandSteer.h), 0 = not armed yet
+    uint32_t ic_band_steer_ms;
     bool ic_wcl_scan_requested;
     bool ic_wcl_scan_active;
     uint8_t ic_wcl_scan_ssid_length;
