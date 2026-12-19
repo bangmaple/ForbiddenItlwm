@@ -82,6 +82,7 @@ u_int8_t ieee80211_node_getrssi(struct ieee80211com *,
  * leave: old/new RSSI (dB above the noise floor scale of ni_rssi) and old/new channel. Read by ITLAudit. */
 uint32_t itlRoamScans, itlRoamTriggers;
 uint32_t itlBandChecks, itlBandSteers;   /* wifi-btcoex: 2.4 GHz band checks that stayed / left for 5 GHz */
+uint32_t itlForeignTaRefused;   /* wifi-btcoex2: candidates refused, transmitter != BSSID (otherwise eligible BSSID) */
 int itlRoamLast[4];
 #define ITL_ROAM_MARGIN_DB 8    /* new node must be this much stronger: no ping-pong between two nodes */
 #define ITL_ROAM_FAIL_CAP  20   /* weak link: roam scan at least every 10.5 s (500 ms x (fail + 1)), not 180 s */
@@ -1107,6 +1108,12 @@ ieee80211_match_bss(struct ieee80211com *ic, struct ieee80211_node *ni,
     if ((ic->ic_flags & IEEE80211_F_DESBSSID) &&
         !IEEE80211_ADDR_EQ(ic->ic_des_bssid, ni->ni_bssid))
         fail |= IEEE80211_NODE_ASSOCFAIL_BSSID;
+    /* wifi-btcoex2: only the BSS itself, not a foreign transmitter claiming its BSSID (include/ItlBandSteer.h). */
+    if (!itl_bss_ta_ok(ni->ni_macaddr, ni->ni_bssid)) {
+        if (!(fail & IEEE80211_NODE_ASSOCFAIL_BSSID) && ni->ni_esslen)
+            ++itlForeignTaRefused;
+        fail |= IEEE80211_NODE_ASSOCFAIL_BSSID;
+    }
     
     if (ic->ic_flags & IEEE80211_F_RSNON) {
         /*

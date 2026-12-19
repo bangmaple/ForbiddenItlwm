@@ -42,4 +42,19 @@ static inline int itl_steer_to_5ghz(int cur24, int cand5, unsigned candRssi, uns
     return candRssi * 100u / maxRssi >= thresholdPct + ITL_STEER_5GHZ_MARGIN_PCT;
 }
 
+/* wifi-btcoex2: a join or roam candidate must be the BSS itself: its transmitter address equal to its BSSID. net80211
+ * keys a node by the transmitter (addr2) and copies the BSSID from addr3 of every beacon/probe response, so a foreign
+ * device that sends such frames with another BSS's BSSID in addr3 passes the pinned-BSSID check. On 12-20 02:37 a
+ * legacy 11a device (no HT/VHT, no WME) did that for the home node and was the stronger candidate: we associated
+ * through it at 54 Mbps OFDM without QoS. An infrastructure AP always sends with addr2 == addr3 (net80211 here builds
+ * no nodes for nontransmitted multiple-BSSID profiles). */
+static inline int itl_bss_ta_ok(const uint8_t *macaddr, const uint8_t *bssid)
+{
+    int i;
+    for (i = 0; i < 6; i++)
+        if (macaddr[i] != bssid[i])
+            return 0;
+    return 1;
+}
+
 #endif

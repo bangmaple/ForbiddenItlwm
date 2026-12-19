@@ -20,6 +20,11 @@ int main() {
     assert(itl_steer_next_ms(0) == 240000u && itl_steer_next_ms(240000u) == 480000u);
     assert(itl_steer_next_ms(960000u) == ITL_STEER_MAX_MS && itl_steer_next_ms(ITL_STEER_MAX_MS) == ITL_STEER_MAX_MS);
     assert(itl_steer_arm_ms(5000000u) == ITL_STEER_MAX_MS);
+    // wifi-btcoex2: candidate must transmit as its own BSSID (12-20 02:37 foreign 11a transmitter case)
+    const uint8_t ap[6] = {0x02, 1, 2, 3, 4, 5}, other[6] = {0x02, 9, 9, 9, 9, 9}, lastByte[6] = {0x02, 1, 2, 3, 4, 6};
+    assert(itl_bss_ta_ok(ap, ap));
+    assert(!itl_bss_ta_ok(other, ap));
+    assert(!itl_bss_ta_ok(lastByte, ap));
     puts("band_steer ok");
     return 0;
 }
