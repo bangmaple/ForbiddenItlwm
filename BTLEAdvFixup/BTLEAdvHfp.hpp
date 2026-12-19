@@ -1,4 +1,4 @@
-// -btleadvhfpcodec helpers (0.9.14d3). Kernel-free, so tests/btleadv_hfp.cpp can run them on the host.
+// -btleadvhfpcodec helpers (0.9.14d4). Kernel-free, so tests/btleadv_hfp.cpp can run them on the host.
 // Ported from mor3a/ForbiddenItlwmEnhanced 88c6b8c (GPL-3.0, like this project); behaviour kept, factored out of
 // kern_start.cpp. Changes from the fork: the re-framer runs only for transparent (mSBC/UWBS) links, so CVSD audio is
 // never touched; a VSC answer that could not be sent is taken back off the queue.
@@ -104,6 +104,27 @@ inline bool clampScoBufferSize(uint8_t *event, size_t size) {
         event[4] != uint8_t(kOpReadBufferSize >> 8) || event[5] != 0x00 || event[8] <= kScoFrame)
         return false;
     event[8] = kScoFrame;
+    return true;
+}
+
+// 0.9.14d4 diagnostics (ioreg only, nothing rewritten).
+// The controller's own SCO buffer as Read Buffer Size reports it, before the clamp: length | count << 8. 0 if the
+// event is not a successful Read Buffer Size Command Complete.
+inline uint32_t scoBufferNote(const uint8_t *event, size_t size) {
+    if (size < 13 || event[0] != kEvtCmdComplete || event[3] != uint8_t(kOpReadBufferSize & 0xff) ||
+        event[4] != uint8_t(kOpReadBufferSize >> 8) || event[5] != 0x00)
+        return 0;
+    return uint32_t(event[8]) | uint32_t(event[11] | event[12] << 8) << 8;
+}
+
+// The eSCO link the controller negotiated (successful Synchronous Connection Complete, 17 parameter bytes):
+// *interval = Transmission_Interval (slots) | Retransmission_Window << 8 | Air_Mode << 16,
+// *pktLen = Rx_Packet_Length | Tx_Packet_Length << 16. The BD_ADDR is skipped.
+inline bool syncConnParams(const uint8_t *event, size_t size, uint32_t *interval, uint32_t *pktLen) {
+    if (size < 19 || event[0] != kEvtSyncConnComplete || event[1] < 17 || event[2] != 0x00)
+        return false;
+    *interval = uint32_t(event[12]) | uint32_t(event[13]) << 8 | uint32_t(event[18]) << 16;
+    *pktLen = uint32_t(event[14] | event[15] << 8) | uint32_t(event[16] | event[17] << 8) << 16;
     return true;
 }
 
