@@ -1041,6 +1041,7 @@ static bool itlBtCoexSerialize(void *, void *, OSSerialize *serializer)
 #ifdef AIRPORT_WCL
 extern uint32_t itlRoamScans, itlRoamTriggers;   // ieee80211_node.c
 extern uint32_t itlBandChecks, itlBandSteers;   // ieee80211_node.c, wifi-btcoex
+extern uint32_t itlForeignTaRefused;   // ieee80211_node.c, wifi-btcoex2
 extern int itlRoamLast[4];
 #endif
 static bool itlAuditSerialize(void *, void *, OSSerialize *serializer)
@@ -1054,7 +1055,7 @@ static bool itlAuditSerialize(void *, void *, OSSerialize *serializer)
              "sleep-pg runs %u fails %u"
 #ifdef AIRPORT_WCL
              "; roam %d: roam scans %u, leaves for a stronger node %u (last: RSSI %d -> %d dB, ch %d -> %d)"
-             ", 2.4 GHz band checks %u, leaves for 5 GHz %u"
+             ", 2.4 GHz band checks %u, leaves for 5 GHz %u, foreign-transmitter candidates refused %u"
 #endif
              "; demandwin %d: awdl0 frames %u, peer traffic registrations %u, periods %u, open ticks %u, now %d"
              "; nekorx %d: filter %s (MAC sends %u, resends %u, router trips %u), phy releases %u restores %u "
@@ -1076,7 +1077,7 @@ static bool itlAuditSerialize(void *, void *, OSSerialize *serializer)
              itlAuditSleepPgFails
 #ifdef AIRPORT_WCL
              , !!(itlAudit & kItlAuditRoam), itlRoamScans, itlRoamTriggers, itlRoamLast[0], itlRoamLast[1],
-             itlRoamLast[2], itlRoamLast[3], itlBandChecks, itlBandSteers
+             itlRoamLast[2], itlRoamLast[3], itlBandChecks, itlBandSteers, itlForeignTaRefused
 #endif
              , !!(itlAudit & kItlAuditDemandWin), itlDemandCount[0], itlDemandCount[1], itlDemandStarts,
              itlDemandOpenTicks, int(itlDemandOpen)

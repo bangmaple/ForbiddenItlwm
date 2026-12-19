@@ -653,7 +653,8 @@ void AirportItlwmSkywalkInterface::publishWCLBeacon(const ieee80211_node *node, 
     if (!bssMatches && wclHasHiddenSsid &&
         AirportWCL::sameSsid(ic->ic_des_essid, ic->ic_des_esslen, wclHiddenSsid, wclHiddenSsidLength))
         bssMatches = IEEE80211_ADDR_EQ(node->ni_bssid, wclHiddenBssid);
-    if ((joinPending || assocNotified) && bssMatches) {
+    // wifi-btcoex2: the BSS's own beacons only; a foreign transmitter claiming its BSSID (addr3) gave macOS an 11a BSS.
+    if ((joinPending || assocNotified) && bssMatches && IEEE80211_ADDR_EQ(node->ni_macaddr, node->ni_bssid)) {
         wclBssValid = messageSize <= sizeof(wclBssInfo);
         if (wclBssValid) {
             bzero(wclBssInfo, sizeof(wclBssInfo));
@@ -1257,6 +1258,7 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
             // WCL polls BEACON_INFO to distinguish fresh reception from a stale BSS.
             if (assocNotified && (joinPending || portAuthorized) &&
                 IEEE80211_ADDR_EQ(beacon->node->ni_bssid, joinBSSID) &&
+                IEEE80211_ADDR_EQ(beacon->node->ni_macaddr, joinBSSID) &&   // wifi-btcoex2: not a foreign transmitter
                 beacon->frame && beacon->frame_length >= 36 &&
                 beacon->frame_length <= 0x800 &&
                 (beacon->frame[0] & 0xfc) == IEEE80211_FC0_SUBTYPE_BEACON) {
