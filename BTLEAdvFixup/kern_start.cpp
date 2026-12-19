@@ -15,12 +15,15 @@
 #include <kern/thread_call.h>
 #include <mach/mach_time.h>
 #include <sys/vnode.h>
+#include <sys/sysctl.h>
 #include "BTLEAdvPatches.hpp"
 #include "BTLEAdvHci.hpp"
 #include "BTLEAdvVerify.hpp"
 #include "BTLEAdvAdvLog.hpp"
 #include "BTLEAdvKcSymbol.hpp"
 #include "BTLEAdvIrk.hpp"
+#include "BTLEAdvSwIrk.hpp"
+#include "BTLEAdvHfp.hpp"
 
 // Patches bluetoothd's pages as they're validated, the same way BlueToolFixup does.
 // Lilu's onProcLoad route was tried first and didn't apply to this process.
@@ -39,6 +42,37 @@ static uint32_t localKeysPages {};
 // irkPages counts bluetoothd pages patched with the irkList set (BTLEAdvIrkPatches, 0: this bluetoothd isn't one it
 // knows). The translation state is atomic: written by the command thread, read on the USB workloop.
 static bool patchIrkList {};
+// 0.9.14d1 (d2: -btleadvhfpcodec fixes), opt-in, ported from mor3a/ForbiddenItlwmEnhanced 88c6b8c (GPL):
+// -btleadvswirk (implies -btleadvirklist): IRKs stay in a kernel table instead of the controller's resolving list;
+// peer RPAs are resolved in software, the live RPA is added next to the identity in the Filter Accept List, and
+// LE Enhanced Connection Complete is rewritten back to the identity address (BTLEAdvSwIrk.hpp). Table under lengthLock.
+static bool patchSwIrk {};
+static BTLEAdv::SwIrkTable swIrkTable {};
+static uint32_t swIrkResolved {}, swIrkFalAdds {}, swIrkConnRewrites {};
+// -btleadvhfpcodec: bluetoothd's UWBS (24 kHz AAC-ELD) controller gate returns true and bm3_usb uses USB Alt 1 for
+// transparent SCO (0.9.14d3; 0.9.14d2: the WBS/mSBC gate stays stock, BTLEAdvHfp.hpp says why); Broadcom-only HFP VSCs (0xFC7E/0xFC1C) are answered here; transparent SCO is set up
+// as 2-EV3 with <= 13 ms latency, LE scanning pauses while it runs, and its isochronous IN data is re-framed into
+// 60-byte packets (BTLEAdvHfp.hpp). debug.btleadv_hfp_lock=1 (root; kern. children are not KPI-exported) refuses SCO setup.
+static bool patchHfpCodec {};
+static uint32_t hfpCodecPages {}, hfpBm3AltPatched {}, hfpVscHandled {}, hfpVscAnswered {}, scoCount {}, hfpScoBlocked {};
+static int hfpScoLock {};
+SYSCTL_INT(_debug, OID_AUTO, btleadv_hfp_lock, CTLFLAG_RW | CTLFLAG_LOCKED, &hfpScoLock, 0,
+           "BTLEAdvFixup -btleadvhfpcodec: refuse Bluetooth HFP SCO setup when 1");
+static void *scoInPipe {}, *scoOutPipe {};
+static mach_vm_address_t orig_pipe_isoc_io {};
+static uint32_t scoInPipes {}, scoOutPipes {}, scoScanPauses {}, scoScanResumes {};
+static BTLEAdv::ScoReframer scoReframer {};        // under lengthLock
+static BTLEAdv::OpQueue hfpVscQueue {};            // answers owed for intercepted VSCs, under lengthLock
+static uint8_t hfpInjectedScans {};                 // our LE scan pause/resume commands owed a completion, under lengthLock
+static uint32_t hfpInjectedSwallowed {};
+static bool scoTransparent {};                      // the SCO link being set up / running carries transparent data
+static bool scoScanPaused {};
+// Set from the event pipe when the SCO link ends or fails there; scanning is restored at bluetoothd's next command
+// (a command thread may send, a completion may not). Fixes the fork leaving LE scanning off after a remote hang-up.
+static bool scoResumePending {};
+static uint16_t activeScoHandle {};
+static uint8_t savedScanEnable[9] {};               // bluetoothd's last LE Set Extended Scan Enable(1), under hciLock
+static bool haveSavedScan {};
 static uint32_t irkPages {};
 static uint32_t irkAdds {}, irkRemoves {}, irkClears {}, irkUnknown {}, irkSkippedZero {}, irkSendFailures {};
 static uint32_t irkPrivacySent {}, irkResolutionSent {};
@@ -97,6 +131,16 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
                 if (patch.irkList)
                     __atomic_add_fetch(&irkPages, 1, __ATOMIC_RELAXED);
             }
+    // Recorded below with the other patches, so a page validated again gets its original bytes too (#62).
+    if (patchHfpCodec && data) {
+        unsigned bm3 = 0;
+        const unsigned gates = BTLEAdv::applyHfpPagePatches(static_cast<uint8_t *>(const_cast<void *>(data)), PAGE_SIZE,
+                                                            &bm3);
+        if (gates)
+            __atomic_add_fetch(&hfpCodecPages, gates, __ATOMIC_RELAXED);
+        if (bm3)
+            __atomic_add_fetch(&hfpBm3AltPatched, 1, __ATOMIC_RELAXED);
+    }
     if (!keep)
         return;
     // Every recorded patch back, BlueToolFixup's included when its hook isn't in this chain. Only after a validation
@@ -272,6 +316,10 @@ static void publishVerify(thread_call_param_t, thread_call_param_t) {
         noteHook("BTLEAdvIrkPrivacyStatus", uint32_t(__atomic_load_n(&irkLastPrivacyStatus, __ATOMIC_RELAXED)));
         noteHook("BTLEAdvIrkResolutionStatus", uint32_t(__atomic_load_n(&irkLastResolutionStatus, __ATOMIC_RELAXED)));
     }
+    if (patchHfpCodec) {
+        noteHook("BTLEAdvHfpCodecPages", __atomic_load_n(&hfpCodecPages, __ATOMIC_RELAXED));
+        noteHook("BTLEAdvHfpBm3AltPatched", __atomic_load_n(&hfpBm3AltPatched, __ATOMIC_RELAXED));
+    }
 }
 
 // Intel's vendor ID is also on hubs and other devices. Without the controller's product name, it
@@ -305,6 +353,26 @@ static IOReturn sendExtra(void *that, IOService *provider, const StandardUSB::De
     }
     extra->release();
     return result;
+}
+
+// -btleadvhfpcodec's own LE Set Extended Scan Enable (pause/resume around transparent SCO). Counted before it goes
+// out (the controller can answer before sendExtra returns), so its Command Complete is consumed, not passed to
+// bluetoothd as an orphan (BTLEAdv::swallowInjectedComplete).
+static void sendInjectedScan(void *that, IOService *provider, const StandardUSB::DeviceRequest &request,
+                             const uint8_t *bytes, uint32_t timeout) {
+    IOSimpleLockLock(lengthLock);
+    const bool counted = hfpInjectedScans < 0xff;
+    if (counted)
+        ++hfpInjectedScans;
+    IOSimpleLockUnlock(lengthLock);
+    if (!counted)
+        return;
+    if (sendExtra(that, provider, request, bytes, 9, timeout) != kIOReturnSuccess) {
+        IOSimpleLockLock(lengthLock);
+        if (hfpInjectedScans)
+            --hfpInjectedScans;
+        IOSimpleLockUnlock(lengthLock);
+    }
 }
 
 // Per set: requested interval range (ms), primary channel map (bits 37/38/39), TX power (dBm, 127 = no preference),
@@ -372,10 +440,100 @@ static void irkMarkerDone(void *owner, void *, IOReturn status, uint32_t bytesTr
         original.action(original.owner, original.parameter, status, reported);
 }
 
+// Sends bytes in place of bluetoothd's command, in its own request: its completion (if any) gets the original length.
+// Used by -btleadvswirk and -btleadvhfpcodec for markers and rewritten commands (the fork's repeated pattern, once).
+static IOReturn sendInPlace(void *that, IOService *provider, const StandardUSB::DeviceRequest &request,
+                            const uint8_t *bytes, size_t len, unsigned int &length, IOUSBHostCompletion *completion,
+                            uint32_t timeout, size_t hciLength) {
+    auto *buffer = IOBufferMemoryDescriptor::withBytes(bytes, len, kIODirectionOut);
+    const bool prepared = buffer && buffer->prepare(kIODirectionOut) == kIOReturnSuccess;
+    IrkMarkerCompletion *ctx = (prepared && completion) ?
+        static_cast<IrkMarkerCompletion *>(IOMalloc(sizeof(IrkMarkerCompletion))) : nullptr;
+    if (!prepared || (completion && !ctx)) {
+        if (prepared)
+            buffer->complete(kIODirectionOut);
+        if (buffer)
+            buffer->release();
+        return kIOReturnNoMemory;
+    }
+    StandardUSB::DeviceRequest sent = request;
+    sent.wLength = uint16_t(len);
+    unsigned int sentLength = uint32_t(len);
+    IOUSBHostCompletion *wrapped = nullptr;
+    if (completion) {
+        ctx->original = *completion;
+        ctx->buffer = buffer;
+        ctx->originalLength = uint32_t(hciLength);
+        ctx->wrapped = {ctx, irkMarkerDone, nullptr};
+        wrapped = &ctx->wrapped;
+    }
+    const IOReturn result = FunctionCast(patched_device_request, orig_device_request)(that, provider, sent, nullptr,
+                                                                                    buffer, sentLength, wrapped, timeout);
+    if (!completion || result != kIOReturnSuccess) {
+        buffer->complete(kIODirectionOut);
+        buffer->release();
+        if (ctx)
+            IOFree(ctx, sizeof(*ctx));
+    }
+    if (result == kIOReturnSuccess && !completion)
+        length = uint32_t(hciLength);
+    return result;
+}
+
 static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data,
                                    IOMemoryDescriptor *descriptor, unsigned int &length, IOUSBHostCompletion *completion,
                                    uint32_t timeout, const uint8_t *hci, size_t hciLength) {
     const BTLEAdv::IrkTranslation t = BTLEAdv::translateIrkCommand(hci, hciLength);
+    if (patchSwIrk) {
+        // -btleadvswirk: nothing reaches the controller's resolving list. The table changes here and bluetoothd's
+        // request carries a 0x1001 marker whose Command Complete becomes 0xFCE9's (0x11 for an unknown sub-command).
+        size_t tableCount = 0;
+        BTLEAdv::IrkMarkerSlot slot {-1, 0};
+        IOSimpleLockLock(lengthLock);
+        if (t.kind == BTLEAdv::kIrkAdd)
+            swIrkTable.add(t.command[3], t.command + 4, t.command + 10);
+        else if (t.kind == BTLEAdv::kIrkRemove)
+            swIrkTable.remove(t.command[3], t.command + 4);
+        else if (t.kind == BTLEAdv::kIrkClear)
+            swIrkTable.clear();
+        tableCount = swIrkTable.count();
+        slot = BTLEAdv::reserveIrkMarker(irkQueue, false, BTLEAdv::kOpReadLocalVersion, false);
+        if (slot.index >= 0) {
+            if (irkQueue.count == 1)
+                irkMarkerSinceNs = nowNanoseconds();
+            if (t.kind == BTLEAdv::kIrkUnknown)
+                BTLEAdv::settleIrkMarker(irkQueue, slot, 0x11, BTLEAdv::kOpReadLocalVersion);
+        }
+        IOSimpleLockUnlock(lengthLock);
+        if (slot.index < 0) {
+            noteHook("BTLEAdvIrkSendFailures", bumpCounter(irkSendFailures));
+            return kIOReturnNoResources;
+        }
+        noteHook("BTLEAdvIrkMarkers", bumpCounter(irkMarkers));
+        const IOReturn result = sendInPlace(that, provider, request, BTLEAdv::kIrkMarker, sizeof(BTLEAdv::kIrkMarker),
+                                            length, completion, timeout, hciLength);
+        if (result != kIOReturnSuccess) {
+            IOSimpleLockLock(lengthLock);
+            BTLEAdv::dropIrkMarker(irkQueue, slot);
+            if (!irkQueue.count)
+                irkMarkerSinceNs = 0;
+            IOSimpleLockUnlock(lengthLock);
+            noteHook("BTLEAdvIrkSendFailures", bumpCounter(irkSendFailures));
+            return result;
+        }
+        noteHook("BTLEAdvSwIrkCount", uint32_t(tableCount));
+        if (t.kind == BTLEAdv::kIrkAdd)
+            noteHook("BTLEAdvIrkAdds", bumpCounter(irkAdds));
+        else if (t.kind == BTLEAdv::kIrkRemove)
+            noteHook("BTLEAdvIrkRemoves", bumpCounter(irkRemoves));
+        else if (t.kind == BTLEAdv::kIrkClear)
+            noteHook("BTLEAdvIrkClears", bumpCounter(irkClears));
+        else if (t.kind == BTLEAdv::kIrkSkip)
+            noteHook("BTLEAdvIrkSkippedZero", bumpCounter(irkSkippedZero));
+        else if (t.kind == BTLEAdv::kIrkUnknown)
+            noteHook("BTLEAdvIrkUnknown", bumpCounter(irkUnknown));
+        return result;
+    }
     // Carry the last real command in bluetoothd's own request so its Command Complete can be rewritten into
     // 0xFCE9's. This caps the burst at <= 3 commands on the first add (0x2027, 0x204e, 0x202d), 2 on later adds
     // (0x2027, 0x204e), and 1 on remove/clear (0x2028/0x2029), avoiding Intel AX201's 3-command EP0 burst limit
@@ -553,6 +711,122 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
         }
 #endif
     }
+    if (patchHfpCodec && hciLength >= 3 && lengthLock) {
+        const uint16_t op = BTLEAdv::hciOpcode(hci, hciLength);
+        const bool sco = op == BTLEAdv::kOpSetupSync || op == BTLEAdv::kOpEnhancedSetupSync;
+        if (__atomic_exchange_n(&scoResumePending, false, __ATOMIC_RELAXED) && op != BTLEAdv::kOpHciReset &&
+            op != BTLEAdv::kOpLeExtScanEnable) {
+            uint8_t scan[9] = {};
+            IOLockLock(hciLock);
+            const bool restore = haveSavedScan;
+            if (restore)
+                lilu_os_memcpy(scan, savedScanEnable, sizeof(scan));
+            IOLockUnlock(hciLock);
+            if (restore)
+                sendInjectedScan(that, provider, request, scan, timeout);
+            noteHook("BTLEAdvScoScanResumes", bumpCounter(scoScanResumes));
+        }
+        if (op == BTLEAdv::kOpHciReset) {
+            __atomic_store_n(&scoScanPaused, false, __ATOMIC_RELAXED);
+            __atomic_store_n(&activeScoHandle, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&scoTransparent, false, __ATOMIC_RELAXED);
+            __atomic_store_n(&scoResumePending, false, __ATOMIC_RELAXED);
+            IOLockLock(hciLock);
+            haveSavedScan = false;
+            IOLockUnlock(hciLock);
+            IOSimpleLockLock(lengthLock);
+            hfpVscQueue.clear();
+            hfpInjectedScans = 0;
+            scoReframer.reset();
+            IOSimpleLockUnlock(lengthLock);
+        } else if ((sco && __atomic_load_n(&hfpScoLock, __ATOMIC_RELAXED)) || op == BTLEAdv::kOpBrcmVsc7E ||
+                   op == BTLEAdv::kOpBrcmVsc1C) {
+            // Answered from here: a 0x1001 marker goes out instead, its Command Complete becomes the answer.
+            IOSimpleLockLock(lengthLock);
+            const bool queued = hfpVscQueue.push(op);
+            IOSimpleLockUnlock(lengthLock);
+            if (!queued)
+                return kIOReturnNoResources;
+            const IOReturn result = sendInPlace(that, provider, request, BTLEAdv::kIrkMarker,
+                                                sizeof(BTLEAdv::kIrkMarker), length, completion, timeout, hciLength);
+            if (result != kIOReturnSuccess) {
+                IOSimpleLockLock(lengthLock);
+                hfpVscQueue.dropNewest();
+                IOSimpleLockUnlock(lengthLock);
+            } else if (sco) {
+                noteHook("BTLEAdvHfpScoBlocked", bumpCounter(hfpScoBlocked));
+            } else {
+                noteHook("BTLEAdvHfpVscHandled", bumpCounter(hfpVscHandled));
+            }
+            return result;
+        } else if (op == BTLEAdv::kOpSetupSync && hciLength >= 20) {
+            noteHook("BTLEAdvScoLastOp", op);
+            noteHook("BTLEAdvScoLastVoice", uint32_t(hci[15] | hci[16] << 8));
+            noteHook("BTLEAdvScoCount", bumpCounter(scoCount));
+            uint8_t mod[20];
+            lilu_os_memcpy(mod, hci, sizeof(mod));
+            uint16_t origPkt = 0, newPkt = 0;
+            const bool transparent = hciLength == 20 && BTLEAdv::rewriteTransparentSetupSync(mod, &origPkt, &newPkt);
+            __atomic_store_n(&scoTransparent, transparent, __ATOMIC_RELAXED);
+            if (transparent) {
+                IOSimpleLockLock(lengthLock);
+                scoReframer.reset();
+                IOSimpleLockUnlock(lengthLock);
+                if (!__atomic_exchange_n(&scoScanPaused, true, __ATOMIC_RELAXED)) {
+                    sendInjectedScan(that, provider, request, BTLEAdv::kLeExtScanDisable, timeout);
+                    noteHook("BTLEAdvScoScanPauses", bumpCounter(scoScanPauses));
+                }
+                noteHook("BTLEAdvScoOrigPktType", origPkt);
+                noteHook("BTLEAdvScoNewPktType", newPkt);
+                return sendInPlace(that, provider, request, mod, sizeof(mod), length, completion, timeout, hciLength);
+            }
+        } else if (op == BTLEAdv::kOpEnhancedSetupSync && hciLength >= 25) {
+            noteHook("BTLEAdvScoLastOp", op);
+            noteHook("BTLEAdvScoLastVoice", uint32_t(hci[13] | hci[18] << 8 | hci[23] << 16));
+            noteHook("BTLEAdvScoCount", bumpCounter(scoCount));
+            const bool transparent = BTLEAdv::enhancedSetupIsTransparent(hci, hciLength);
+            if (transparent) {
+                IOSimpleLockLock(lengthLock);
+                scoReframer.reset();
+                IOSimpleLockUnlock(lengthLock);
+            }
+            __atomic_store_n(&scoTransparent, transparent, __ATOMIC_RELAXED);
+        } else if (op == BTLEAdv::kOpLeExtScanEnable && hciLength >= 9) {
+            IOLockLock(hciLock);
+            haveSavedScan = hci[3] == 1;
+            if (haveSavedScan)
+                lilu_os_memcpy(savedScanEnable, hci, sizeof(savedScanEnable));
+            IOLockUnlock(hciLock);
+            if (hci[3] == 1 && __atomic_load_n(&scoScanPaused, __ATOMIC_RELAXED)) {
+                // Scanning stays off while transparent SCO runs; it's turned back on when the link goes.
+                uint8_t mod[9];
+                lilu_os_memcpy(mod, hci, sizeof(mod));
+                mod[3] = 0;
+                return sendInPlace(that, provider, request, mod, sizeof(mod), length, completion, timeout, hciLength);
+            }
+        } else if (op == BTLEAdv::kOpHciDisconnect && hciLength >= 5) {
+            const uint16_t handle = uint16_t((hci[3] | hci[4] << 8) & 0x0fff);
+            const uint16_t scoHandle = __atomic_load_n(&activeScoHandle, __ATOMIC_RELAXED);
+            if ((!scoHandle || handle == scoHandle) && __atomic_load_n(&scoScanPaused, __ATOMIC_RELAXED)) {
+                // Only scanning is restored here. The controller keeps streaming the link until Disconnection
+                // Complete (166 ms at the 22:27:58 hang-up), so the link stays transparent and re-framed until then:
+                // d2 ended it here and the raw Alt 1 stream reached bluetoothd ("SCO data for unknown handle").
+                __atomic_store_n(&scoScanPaused, false, __ATOMIC_RELAXED);
+                const IOReturn result = FunctionCast(patched_device_request, orig_device_request)(
+                    that, provider, request, data, descriptor, length, completion, timeout);
+                uint8_t scan[9] = {};
+                IOLockLock(hciLock);
+                const bool restore = haveSavedScan;
+                if (restore)
+                    lilu_os_memcpy(scan, savedScanEnable, sizeof(scan));
+                IOLockUnlock(hciLock);
+                if (restore)
+                    sendInjectedScan(that, provider, request, scan, timeout);
+                noteHook("BTLEAdvScoScanResumes", bumpCounter(scoScanResumes));
+                return result;
+            }
+        }
+    }
     if (patchIrkList && hciLength >= 3) {
         const uint16_t op = BTLEAdv::hciOpcode(hci, hciLength);
         if (op == BTLEAdv::kOpHciReset) {
@@ -561,8 +835,36 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
                 IOSimpleLockLock(lengthLock);
                 BTLEAdv::clearIrkMarkers(irkQueue);
                 irkMarkerSinceNs = 0;
+                if (patchSwIrk)
+                    swIrkTable.clear();
                 IOSimpleLockUnlock(lengthLock);
             }
+        }
+        if (patchSwIrk && lengthLock && hciLength >= 10 && (hci[3] == 0x00 || hci[3] == 0x01) &&
+            (op == BTLEAdv::kOpFalAdd || op == BTLEAdv::kOpFalRemove)) {
+            // The identity bluetoothd adds to (or removes from) the Filter Accept List brings its last seen RPA along.
+            uint8_t fal[10] = {uint8_t(op & 0xff), uint8_t(op >> 8), 7, 0x01};
+            bool send = false;
+            IOSimpleLockLock(lengthLock);
+            if (BTLEAdv::SwIrkEntry *e = swIrkTable.findByIdentity(hci[3], hci + 4)) {
+                if (op == BTLEAdv::kOpFalAdd && e->hasRpa) {
+                    lilu_os_memcpy(fal + 4, e->lastRpa, 6);
+                    lilu_os_memcpy(e->falRpa, e->lastRpa, 6);
+                    e->injectedInFal = send = true;
+                } else if (op == BTLEAdv::kOpFalRemove && e->injectedInFal) {
+                    lilu_os_memcpy(fal + 4, e->falRpa, 6);
+                    e->injectedInFal = false;
+                    send = true;
+                }
+            }
+            IOSimpleLockUnlock(lengthLock);
+            if (send && sendExtra(that, provider, request, fal, sizeof(fal), timeout) == kIOReturnSuccess &&
+                op == BTLEAdv::kOpFalAdd)
+                noteHook("BTLEAdvSwIrkFalAdds", bumpCounter(swIrkFalAdds));
+        } else if (patchSwIrk && lengthLock && op == BTLEAdv::kOpFalClear) {
+            IOSimpleLockLock(lengthLock);
+            swIrkTable.clearFalFlags();
+            IOSimpleLockUnlock(lengthLock);
         }
         if (op == BTLEAdv::kOpVendorLeMeta)
             return sendIrkTranslation(that, provider, request, data, descriptor, length, completion, timeout, hci,
@@ -706,6 +1008,20 @@ static void captureInterruptPipe(void *that, StandardUSB::EndpointDescriptor con
         interruptPipe = that;
         // Shows in reports that the fix has a pipe to work with (#71).
         noteHook("BTLEAdvEventPipes", bumpCounter(eventPipes));
+    } else if (patchHfpCodec && (bytes[3] & 0x03) == 0x01) {
+        // -btleadvhfpcodec: the controller's isochronous (SCO) pipes.
+        if (bytes[2] & 0x80) {
+            __atomic_store_n(&scoInPipe, that, __ATOMIC_RELAXED);
+            if (lengthLock) {
+                IOSimpleLockLock(lengthLock);
+                scoReframer.restart();   // new byte stream; the SCO link and its handle are unchanged
+                IOSimpleLockUnlock(lengthLock);
+            }
+            noteHook("BTLEAdvScoInPipes", bumpCounter(scoInPipes));
+        } else {
+            __atomic_store_n(&scoOutPipe, that, __ATOMIC_RELAXED);
+            noteHook("BTLEAdvScoOutPipes", bumpCounter(scoOutPipes));
+        }
     }
 }
 
@@ -751,6 +1067,10 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
     // looks at the event while one of its commands waits (BTLEAdv::irkWantsEvents, #62). Otherwise, unless the
     // LE Data Length fix asked for this read, it passes through untouched: no prepare(), no copy, no lock held longer.
     bool look = delayed->lengthWrapped;
+    // -btleadvswirk looks at every event (advertising reports, connection completes); -btleadvhfpcodec too (SCO
+    // connection and disconnection, VSC answers, Read Buffer Size).
+    if (!look && (patchSwIrk || patchHfpCodec) && status == kIOReturnSuccess && lengthLock)
+        look = true;
     if (!look && patchIrkList && status == kIOReturnSuccess && lengthLock) {
         IOSimpleLockLock(lengthLock);
         look = BTLEAdv::irkWantsEvents(irkQueue);
@@ -781,8 +1101,15 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
             IOSimpleLockLock(lengthLock);
             size_t rewritten = size;
             bool irkRewrote = false;
+            bool swResolved = false, swConnRewrote = false, scoBufClamped = false, hfpAnswered = false, hfpSwallowed = false;
+            uint32_t swallowed = 0;
+            uint32_t scoHandleNote = ~0u;
             int irkAdd = -1, irkPriv = -1, irkRes = -1;
             uint32_t irkRefused = 0, irkMissed = 0;
+            if (patchSwIrk) {
+                (void)swIrkTable.observeAdvEvent(event, size, &swResolved);
+                swConnRewrote = swIrkTable.rewriteEnhancedConnComplete(event, size);
+            }
             if (patchIrkList) {
                 // Capture controller statuses before rewriteIrkQueueHead overwrites the opcode in place.
                 irkAdd = BTLEAdv::irkCompletionStatus(event, size, BTLEAdv::kOpResolvingAdd);
@@ -802,9 +1129,59 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
                 irkRefused = irkQueue.refused;
                 irkMissed = irkQueue.missed;
             }
-            if (!irkRewrote && delayed->lengthWrapped)
+            if (patchHfpCodec) {
+                if (event[0] == BTLEAdv::kEvtSyncConnComplete && size >= 5 && event[2] == 0x00) {
+                    const uint16_t h = uint16_t((event[3] | event[4] << 8) & 0x0fff);
+                    __atomic_store_n(&activeScoHandle, h, __ATOMIC_RELAXED);
+                    scoReframer.handle = h;   // lengthLock is held here
+                    scoHandleNote = h;
+                }
+                if (event[0] == BTLEAdv::kEvtSyncConnComplete && size >= 5 && event[2] != 0x00 &&
+                    __atomic_exchange_n(&scoScanPaused, false, __ATOMIC_RELAXED)) {
+                    __atomic_store_n(&scoTransparent, false, __ATOMIC_RELAXED);
+                    __atomic_store_n(&scoResumePending, true, __ATOMIC_RELAXED);
+                }
+                if (event[0] == BTLEAdv::kEvtDisconnComplete && size >= 6 && event[2] == 0x00) {
+                    const uint16_t h = uint16_t((event[3] | event[4] << 8) & 0x0fff);
+                    if (h && h == scoReframer.handle) {
+                        // The link is gone: its partial frame is dropped and isochronous data still in flight is
+                        // handed to bluetoothd empty, until the next Synchronous Connection Complete.
+                        scoReframer.reset();
+                        scoHandleNote = 0;
+                    }
+                    if (h && h == __atomic_load_n(&activeScoHandle, __ATOMIC_RELAXED)) {
+                        __atomic_store_n(&activeScoHandle, 0, __ATOMIC_RELAXED);
+                        __atomic_store_n(&scoTransparent, false, __ATOMIC_RELAXED);
+                        if (__atomic_exchange_n(&scoScanPaused, false, __ATOMIC_RELAXED))
+                            __atomic_store_n(&scoResumePending, true, __ATOMIC_RELAXED);
+                    }
+                }
+                uint16_t owed = 0;
+                if (!irkRewrote && BTLEAdv::isMarkerComplete(event, size) && hfpVscQueue.pop(owed)) {
+                    rewritten = BTLEAdv::answerForOp(event, owed);
+                    hfpAnswered = true;
+                }
+                if (!irkRewrote && !hfpAnswered)
+                    scoBufClamped = BTLEAdv::clampScoBufferSize(event, size);
+                if (!irkRewrote && !hfpAnswered && !scoBufClamped &&
+                    BTLEAdv::swallowInjectedComplete(event, size, BTLEAdv::kOpLeExtScanEnable, hfpInjectedScans)) {
+                    hfpSwallowed = true;
+                    swallowed = ++hfpInjectedSwallowed;
+                }
+            }
+            if (!irkRewrote && !hfpAnswered && delayed->lengthWrapped)
                 rewritten = BTLEAdv::rewriteEvent(lengthState, event, size);
             IOSimpleLockUnlock(lengthLock);
+            if (swResolved)
+                noteHook("BTLEAdvSwIrkResolved", bumpCounter(swIrkResolved));
+            if (swConnRewrote)
+                noteHook("BTLEAdvSwIrkConnRewrites", bumpCounter(swIrkConnRewrites));
+            if (scoBufClamped)
+                noteHook("BTLEAdvHfpScoBufClamped", 60);
+            if (hfpSwallowed)
+                noteHook("BTLEAdvHfpInjectedSwallowed", swallowed);
+            if (scoHandleNote != ~0u)
+                noteHook("BTLEAdvScoHandle", scoHandleNote);
             if (irkRewrote) {
                 noteHook("BTLEAdvIrkMarkersRewritten", bumpCounter(irkMarkersRewritten));
                 // Answers bluetoothd got that weren't success, and markers answered before their command's own
@@ -828,15 +1205,19 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
             // be claimed when every rewritten byte is really in the buffer: forwarding the original
             // size leaves stale feature bytes behind, which the stack parses as garbage events and
             // bluetoothd takes the parser desync as fatal (reason 607).
-            if (irkRewrote || rewritten != size) {
+            if (irkRewrote || hfpAnswered || rewritten != size) {
                 if (buffer->writeBytes(0, event, rewritten) == rewritten) {
                     bytesTransferred = uint32_t(rewritten);
-                    if (!irkRewrote)
+                    if (hfpAnswered)
+                        noteHook("BTLEAdvHfpVscAnswered", bumpCounter(hfpVscAnswered));
+                    else if (!irkRewrote)
                         noteHook("BTLEAdvLengthRewrites", bumpCounter(lengthRewrites));
                 } else {
                     noteHook("BTLEAdvLengthFailures", bumpCounter(lengthFailures));
                     abort = true;   // a duplicate that can't be rewritten can't be waited for either
                 }
+            } else if (swConnRewrote || scoBufClamped || hfpSwallowed) {
+                (void)buffer->writeBytes(0, event, size);   // same length, bytes changed in place
             }
         }
         buffer->complete(kIODirectionInOut);
@@ -880,6 +1261,8 @@ static IOReturn patched_pipe_io(void *that, IOMemoryDescriptor *dataBuffer, uint
             if (bufferLength >= BTLEAdv::kDataLengthEventLength)
                 wrap = true;
         }
+        if (patchHfpCodec && bufferLength >= BTLEAdv::kDataLengthEventLength)
+            wrap = true;
         const uint32_t expired = lengthState.expired, aborts = lengthState.aborts;
         IOSimpleLockUnlock(lengthLock);
         if (irkExpired)
@@ -911,6 +1294,97 @@ static IOReturn patched_pipe_io(void *that, IOMemoryDescriptor *dataBuffer, uint
         }
     }
     return FunctionCast(patched_pipe_io, orig_pipe_io)(that, dataBuffer, bytesTransferred, completion, completionTimeoutMs);
+}
+
+// -btleadvhfpcodec, transparent SCO only: the IN pipe's data is re-framed (BTLEAdvHfp.hpp ScoReframer) in its
+// completion, which owns the caller's closure as DelayedCompletion does.
+struct ScoIsocCompletion {
+    IOUSBHostIsochronousCompletion original;
+    IOMemoryDescriptor *buffer;
+    uint32_t frameListCount;
+    IOUSBHostIsochronousCompletion wrapped;
+};
+static uint32_t scoInPktsSeen {};
+
+static void scoIsocReadDone(void *owner, void *, IOReturn status, IOUSBHostIsochronousFrame *frameList) {
+    auto *ctx = static_cast<ScoIsocCompletion *>(owner);
+    const IOUSBHostIsochronousCompletion original = ctx->original;
+    IOMemoryDescriptor *buffer = ctx->buffer;
+    const uint32_t frameListCount = ctx->frameListCount;
+    IOFree(ctx, sizeof(*ctx));
+    // A hold this call took is the only one released here (as in rewriteCompletion, PR #61).
+    if ((status == kIOReturnSuccess || status == kIOReturnUnderrun) && frameList && buffer &&
+        buffer->prepare(kIODirectionInOut) == kIOReturnSuccess) {
+        uint32_t offset = 0;
+        for (uint32_t i = 0; i < frameListCount; i++) {
+            const uint32_t complete = frameList[i].completeCount;
+            if ((frameList[i].status == kIOReturnSuccess || frameList[i].status == kIOReturnUnderrun) && complete) {
+                uint8_t chunk[128];
+                const uint32_t got = uint32_t(buffer->readBytes(offset, chunk, min(complete, uint32_t(sizeof(chunk)))));
+                IOSimpleLockLock(lengthLock);
+                scoReframer.feed(chunk, got);
+                IOSimpleLockUnlock(lengthLock);
+            }
+            offset += frameList[i].requestCount;
+        }
+        IOSimpleLockLock(lengthLock);
+        scoReframer.reframe();
+        const bool active = scoReframer.replacesData();
+        const uint32_t inPkts = scoReframer.inPkts, outPkts = scoReframer.outPkts;
+        IOSimpleLockUnlock(lengthLock);
+        if (active) {
+            offset = 0;
+            for (uint32_t i = 0; i < frameListCount; i++) {
+                const uint32_t request = frameList[i].requestCount;
+                uint8_t chunk[128];
+                IOSimpleLockLock(lengthLock);
+                const uint32_t take = scoReframer.take(chunk, min(request, uint32_t(sizeof(chunk))));
+                IOSimpleLockUnlock(lengthLock);
+                if (take)
+                    buffer->writeBytes(offset, chunk, take);
+                frameList[i].completeCount = take;
+                frameList[i].status = kIOReturnSuccess;
+                offset += request;
+            }
+        }
+        buffer->complete(kIODirectionInOut);
+        // Counters only, published from the completion like the pipe counters (noteHook is used there too).
+        if (inPkts != __atomic_load_n(&scoInPktsSeen, __ATOMIC_RELAXED) && (inPkts & 0xff) == 1) {
+            __atomic_store_n(&scoInPktsSeen, inPkts, __ATOMIC_RELAXED);
+            noteHook("BTLEAdvScoReframedIn", inPkts);
+            noteHook("BTLEAdvScoReframedOut", outPkts);
+        }
+    }
+    if (original.action)
+        original.action(original.owner, original.parameter, status, frameList);
+}
+
+static IOReturn patched_pipe_isoc_io(void *that, IOMemoryDescriptor *dataBuffer, IOUSBHostIsochronousFrame *frameList,
+                                     uint32_t frameListCount, uint64_t firstFrameNumber,
+                                     IOUSBHostIsochronousCompletion *completion) {
+    // Stock behaviour unless a transparent (mSBC/UWBS) SCO link is set up: then the transfers start on the next
+    // available frame (firstFrameNumber 0, XHCI) after bm3_usb's Alt change, and IN data is re-framed.
+    if (patchHfpCodec && __atomic_load_n(&scoTransparent, __ATOMIC_RELAXED) && that &&
+        (that == __atomic_load_n(&scoOutPipe, __ATOMIC_RELAXED) || that == __atomic_load_n(&scoInPipe, __ATOMIC_RELAXED))) {
+        if (that == __atomic_load_n(&scoInPipe, __ATOMIC_RELAXED) && dataBuffer && frameList && frameListCount &&
+            completion && lengthLock) {
+            auto *ctx = static_cast<ScoIsocCompletion *>(IOMalloc(sizeof(ScoIsocCompletion)));
+            if (ctx) {
+                ctx->original = *completion;
+                ctx->buffer = dataBuffer;
+                ctx->frameListCount = frameListCount;
+                ctx->wrapped = {ctx, scoIsocReadDone, nullptr};
+                const IOReturn result = FunctionCast(patched_pipe_isoc_io, orig_pipe_isoc_io)(
+                    that, dataBuffer, frameList, frameListCount, 0, &ctx->wrapped);
+                if (result != kIOReturnSuccess)
+                    IOFree(ctx, sizeof(*ctx));
+                return result;
+            }
+        }
+        firstFrameNumber = 0;
+    }
+    return FunctionCast(patched_pipe_isoc_io, orig_pipe_isoc_io)(that, dataBuffer, frameList, frameListCount,
+                                                                 firstFrameNumber, completion);
 }
 
 static const char *usbHostPaths[] {"/System/Library/Extensions/IOUSBHostFamily.kext/Contents/MacOS/IOUSBHostFamily"};
@@ -952,7 +1426,16 @@ PluginConfiguration ADDPR(config) {
         patchScanning = !checkKernelArgument("-btlenoscan");
         patchDuplicateFilter = checkKernelArgument("-btleadvnodupfilter");
         patchLocalKeys = checkKernelArgument("-btleadvlocalkeys");
-        patchIrkList = checkKernelArgument("-btleadvirklist");
+        // -btleadvswirk implies -btleadvirklist (same bluetoothd patches, software resolution instead of the controller's).
+        patchSwIrk = checkKernelArgument("-btleadvswirk");
+        patchIrkList = patchSwIrk || checkKernelArgument("-btleadvirklist");
+        patchHfpCodec = checkKernelArgument("-btleadvhfpcodec");
+        if (patchSwIrk)
+            noteHook("BTLEAdvSwIrkEnabled", 1);
+        if (patchHfpCodec) {
+            sysctl_register_oid(&sysctl__debug_btleadv_hfp_lock);
+            noteHook("BTLEAdvHfpCodecEnabled", 1);
+        }
         {
             uint32_t sched = 0;
             advLogOn = checkKernelArgument("-btleadvlog") ||
@@ -1117,6 +1600,17 @@ PluginConfiguration ADDPR(config) {
             if (!configRouted && !initRouted)
                 SYSLOG("btleadv", "failed to route pipe creation");
             noteHook("BTLEAdvPipeHooks", (configRouted ? 1U : 0U) | (initRouted ? 2U : 0U) | (ioRouted ? 4U : 0U));
+            if (patchHfpCodec) {
+                KernelPatcher::RouteRequest isocRoute(
+                    "__ZN13IOUSBHostPipe2ioEP18IOMemoryDescriptorP25IOUSBHostIsochronousFramejyP30IOUSBHostIsochronousCompletion",
+                    patched_pipe_isoc_io, orig_pipe_isoc_io);
+                const bool isocRouted = patcher.routeMultiple(index, &isocRoute, 1, address, size);
+                if (!isocRouted) {
+                    SYSLOG("btleadv", "failed to route pipe isoc io");
+                    patcher.clearError();
+                }
+                noteHook("BTLEAdvScoIsocHooked", isocRouted ? 1U : 0U);
+            }
         });
     }
 };
