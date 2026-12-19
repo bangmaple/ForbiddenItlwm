@@ -13,7 +13,7 @@ R=Path(__file__).resolve().parents[1]
 NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.0'
 # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
 TARGETS={
-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4',skip=('macOS15','macOS14','macOS13')),
+    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4-wifiperf5v',skip=('macOS15','macOS14','macOS13')),
     'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.7.0-beta.4-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
     'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.7.0-beta.4-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),

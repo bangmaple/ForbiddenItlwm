@@ -41,7 +41,8 @@ private:
         PageSize = 4096,
         PagesPerBlock = 256,
         BlockSize = PageSize * PagesPerBlock,
-        BlockCount = 32,
+        BlockCount = 32,        // default pool: 32 MiB
+        MaxBlockCount = 64,     // BZ family (AirportBZ): 8192 RX buffers need 32 MiB alone
         Occupied = 0xffff,
         Retired = 0x8000
     };
@@ -56,7 +57,8 @@ private:
     };
 
     bool initialize(IOPCIDevice *device, IOService *owner, uint8_t bits);
-    Block blocks[BlockCount];
+    Block blocks[MaxBlockCount];
+    uint32_t blockCount;   // blocks in use: BlockCount, or MaxBlockCount on BZ
     IOSimpleLock *lock;
     IOPCIDevice *device;
     IOService *owner;
@@ -66,6 +68,7 @@ private:
     uint32_t failures;
     bool opened;
     bool recyclingDeferred;
+    bool enforce4GiBBoundary;   // BZ (0x7740/0x272B): no buffer may cross a 4 GiB line
 };
 
 #endif

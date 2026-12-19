@@ -65,6 +65,7 @@ int timeout_add_msec(CTimeout **to, int msecs);
 int timeout_add_sec(CTimeout **to, int secs);
 int timeout_add_usec(CTimeout **to, int usecs);
 int timeout_del(CTimeout **to);
+void ieee80211_gated(void (*fn)(void *), void *arg);
 int timeout_pending(CTimeout **to);
 int timeout_free(CTimeout **to);
 

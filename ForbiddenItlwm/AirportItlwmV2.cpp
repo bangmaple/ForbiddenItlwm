@@ -113,6 +113,7 @@ static uint32_t itlAWDLMiContentHashOf(const uint8_t *tlvs, size_t length)
 // ItlIwx.cpp: the 16 channels the radio really follows, while the macOS-plan follower runs with
 // -itlschedadvertise; false otherwise, and our frames advertise the fixed channel as before.
 extern bool itlAWDLExecPlan(uint8_t *out);
+extern void itlAwdlNoteDemand(unsigned source);   // wifiperf4 itlaudit 0x400 (ItlIwx.cpp)
 // ItlIwx.cpp: our own election metric and counter, as macOS put them in the template's election v2
 // TLV, for the driver's election; and the election result and clock our frames should advertise.
 volatile uint32_t itlAWDLSelfMetric, itlAWDLSelfCounter, itlAWDLSelfKnown;
@@ -212,6 +213,8 @@ static uint64_t itlInfraSumPkIn, itlInfraSumByIn, itlInfraSumPkOut, itlInfraSumB
 // multicast; bytes are scaled by the unicast share of packets.
 static uint64_t itlInfraLastMcIn, itlInfraLastMcOut, itlInfraSumMcIn, itlInfraSumMcOut;
 static uint32_t itlInfraTicks, itlInfraStatFails;
+// wifiperf5m: ticks the feed was held back because an AWDL peer had data (see reportInfraTraffic).
+static uint32_t itlInfraPausedTicks;
 // Unicast TX per access category (ItlInfraReport.hpp, D2), counted as packets are queued for the card (on the
 // command gate) and read by reportInfraTraffic (on the watchdog's work loop).
 static uint64_t itlInfraTxPk[4], itlInfraTxBy[4];
@@ -248,6 +251,8 @@ static ItlInfra::Roam itlRoam;
 // APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START on the AWDL interface at each extended AW of the follower's clock.
 extern bool itlAWDLAwStart(uint8_t *out36, uint64_t *nextInUS);
 extern bool itlAWDLAwEnd(uint8_t *out, size_t length);
+// awdl12 -itlawdlfollowaw (ItlIwx.cpp): the timer runs for it even without -itlawstart.
+extern bool itlAWDLFollowAwWanted();
 static int itlAwStartState;   // 0 not read yet, 1 off, 2 on
 static IOTimerEventSource *itlAwStartTimer;
 static uint32_t itlAwStartPosted, itlAwStartIdle, itlAwStartWatch;
@@ -308,6 +313,24 @@ extern bool itlAWDLDefaults();
 #include <AWDLManagementFrame.hpp>
 #include <AWDLLocalSchedule.hpp>
 #include <AWDLPeerProbe.hpp>
+#include <AWDLSuiBump18.hpp>
+// awdl18 itlawdlsuibump=<ms>: our MI frames' service update indicator (AWDLSuiBump18.hpp). 0 = only when the service
+// records change without macOS changing the SUI; N >= 500 = also every N ms while records exist. Absent = off.
+// Only the frame builder's thread calls buildMITLVs, so the state needs no lock.
+static int itlSuiBumpCache = -1;
+static uint64_t itlSuiBumpPeriodUS;
+static ItlAWDL::SuiBumpState itlSuiBump;
+static uint64_t itlSuiBumpPublishUS;
+static bool itlSuiBumpOn()
+{
+    if (itlSuiBumpCache < 0) {
+        uint32_t ms = 0;
+        itlSuiBumpCache = PE_parse_boot_argn("itlawdlsuibump", &ms, sizeof(ms)) ? 1 : 0;
+        if (itlSuiBumpCache && ms)
+            itlSuiBumpPeriodUS = uint64_t(ms < 500 ? 500 : ms > 60000 ? 60000 : ms) * 1000ULL;
+    }
+    return itlSuiBumpCache == 1;
+}
 #include <AWDLElection.hpp>
 // ItlIwx.cpp: the election result and clock our frames advertise; false when off.
 extern bool itlAWDLClockState(ItlAWDL::ElectionAdvert *advert, ItlAWDL::Clock *clock);
@@ -403,6 +426,8 @@ IOReturn ItlAWDLInterface::setAWDL_PEER_TRAFFIC_REGISTRATION(apple80211_awdl_pee
     if (!nativeState.accept)
         return unsupported("setAWDL_PEER_TRAFFIC_REGISTRATION");
     // Acknowledged only. Its embedded pointer is neither read nor kept.
+    if (data)
+        itlAwdlNoteDemand(1);   // wifiperf4: a service registered traffic with an AWDL peer
     return data ? kIOReturnSuccess : kIOReturnBadArgument;
 }
 
@@ -918,6 +943,21 @@ bool ItlAWDLInterface::buildMITLVs(const uint8_t *mi, size_t miLength, uint8_t *
                                                           scratch, capacity, &length, uint8_t(itlAWDLFixedChannel()),
                                                           uint8_t(itlAWDLChannelClass()), itlAWDLTwoStreams());
     }
+    if (built && length <= capacity && itlSuiBumpOn()) {
+        const uint64_t now = itlAWDLUptimeUS();
+        (void)ItlAWDL::suiBumpApply(scratch, length, itlSuiBump, now, itlSuiBumpPeriodUS);
+        if (now - itlSuiBumpPublishUS >= 2000000ULL) {
+            itlSuiBumpPublishUS = now;
+            char t[300];
+            const ItlAWDL::SuiBumpState &b = itlSuiBump;
+            snprintf(t, sizeof(t), "on, period %llu ms; MI frames %u, SUI rewritten %u, bumps for service changes %u, "
+                     "periodic %u, template SUI changes %u, no TLV 6 %u, offset %u, last SUI out %u",
+                     (unsigned long long)(itlSuiBumpPeriodUS / 1000ULL), b.frames, b.rewritten, b.contentBumps,
+                     b.periodicBumps, b.templateChanges, b.noSui, unsigned(b.offset), unsigned(b.lastOut));
+            if (auto *root = IORegistryEntry::getRegistryRoot())
+                root->setProperty("ITLAWDLSuiBump", t);
+        }
+    }
     if (built && length <= capacity) {
         memcpy(output, scratch, length);
         *written = length;
@@ -1197,7 +1237,12 @@ IOReturn ItlAWDLInterface::receiveManagementFrame(IO80211Controller *controller,
             itlSubmitMgmtFrame(interface, p, 12, metadata, sizeof(*metadata));
         }
     } sink = {pool, this};
-    const uint32_t band = channel <= 14 ? APPLE80211_C_FLAG_2GHZ : APPLE80211_C_FLAG_5GHZ;
+    // channel is the HAL's ic_channels[] index: the number on 2.4/5 GHz, 182-240 on 6 GHz.
+    uint32_t band = channel <= 14 ? APPLE80211_C_FLAG_2GHZ : APPLE80211_C_FLAG_5GHZ;
+    if (channel >= IEEE80211_6GHZ_CHAN_FIRST_IDX && channel <= IEEE80211_6GHZ_CHAN_LAST_IDX) {
+        band = APPLE80211_C_FLAG_6GHZ;
+        channel = IEEE80211_6GHZ_IDX2CHAN(channel);
+    }
     const IOReturn result = ItlAWDL::copyManagementFrame(sink, frame, length, channel, band, rssi);
     if (result == kIOReturnSuccess) {
         ++managementSubmissions;
@@ -1283,6 +1328,8 @@ UInt32 ItlAWDLInterface::acceptTransmit(IOSkywalkPacket *const *packets, UInt32 
             ++transmitQueued;
             queued = true;
         }
+        if (bytes && length >= 14)
+            itlAwdlNoteDemand(0);   // wifiperf4: macOS has something to send over AWDL
         if (!queued) ++transmitDropped;
         transmitDone[transmitDoneCount++] = packets[accepted];
     }
@@ -2497,12 +2544,24 @@ static void itlReportAWDLData(AirportItlwm *self)
     }
 }
 
+// itlwm-audit-20261216 (ItlIwx.cpp): itlaudit bits and the system-sleep marker.
+extern bool itlSystemSleeping;
+bool itlAuditSleepGuardOn();
+void itlAuditNoteGuardIdle();
+
 // see itlAwStartState.
 static void itlAwStartFire(OSObject *owner, IOTimerEventSource *sender)
 {
     auto self = OSDynamicCast(AirportItlwm, owner);
     if (!self || !sender)
         return;
+    // itlwm-audit sleep guard: no AW-start/end events to IO80211 while the card is powered off; idle at 1 Hz and resume
+    // after setPowerStateOn (the timer lives on fWatchdogWorkLoop, outside the command gate, and was never cancelled).
+    if (self->pmPowerState != kPowerStateOn && itlAuditSleepGuardOn()) {
+        itlAuditNoteGuardIdle();
+        sender->setTimeoutMS(1000);
+        return;
+    }
     uint8_t ev[36];
     uint64_t next = 100000;
     if ((itlAwStartPosted + itlAwStartIdle) % 4 == 0) {
@@ -2608,7 +2667,22 @@ void AirportItlwm::reportInfraTraffic()
     itlInfraSumMcIn += mcIn;
     itlInfraSumMcOut += mcOut;
     auto netif = static_cast<IO80211SkywalkInterface *>(fNetIf);
-    if (fHalService->get80211Controller()->ic_state == IEEE80211_S_RUN) {
+    // wifiperf5m: while an AWDL peer has data (AirDrop HELLO/ASK/transfer) and for 10 s after, the station's traffic is
+    // not fed. With it fed, ~70 background packets/s put macOS's AWDL scheduler in Infra Priority (threshold 50,
+    // currentInfraTrafficType), AWDL got 22-34% of the air, the iPhone's ASK after HELLO was lost and IO80211 uncached
+    // the peer "Due to Inactivity" 3 s later (12-17 19:54 first-attempt failure). Discovery-only peers don't count.
+    constexpr uint64_t kAwdlDataHoldUS = 10000000;
+    bool awdlData = false;
+    {
+        ItlAWDL::DataPeer dp[ItlAWDL::PeerCacheRequests::kPeers];
+        uint64_t dnow = 0;
+        const unsigned dn = itlAWDLDataPeers(dp, ItlAWDL::PeerCacheRequests::kPeers, kAwdlDataHoldUS, &dnow);
+        for (unsigned i = 0; i < dn && !awdlData; ++i)
+            awdlData = ItlAWDL::recentData(dp[i].rxUS, dp[i].txUS, dnow, kAwdlDataHoldUS);
+    }
+    if (awdlData)
+        ++itlInfraPausedTicks;
+    else if (fHalService->get80211Controller()->ic_state == IEEE80211_S_RUN) {
         if (pkIn > 0)
             itlRecordInputPacket(netif, pkIn, byIn);
         for (int ac = 0; ac < 4; ++ac) {
@@ -2628,10 +2702,10 @@ void AirportItlwm::reportInfraTraffic()
     nowUS /= 1000;
     if (nowUS - itlInfraPublishedUS >= 5000000) {   // every 5 s, however often it's fed
         itlInfraPublishedUS = nowUS;
-        char s[320];
-        snprintf(s, sizeof(s), "feeds %u (at AW start %u, watchdog %u) fails %u; reported (unicast) in %llu pkts %llu bytes, "
+        char s[360];
+        snprintf(s, sizeof(s), "feeds %u (at AW start %u, watchdog %u) fails %u paused-for-awdl %u; reported (unicast) in %llu pkts %llu bytes, "
                  "out %llu pkts %llu bytes (BE %llu BK %llu VI %llu VO %llu); left out multicast/broadcast in %llu out %llu",
-                 itlInfraTicks, itlInfraFeedsAw, itlInfraFeedsWatchdog, itlInfraStatFails,
+                 itlInfraTicks, itlInfraFeedsAw, itlInfraFeedsWatchdog, itlInfraStatFails, itlInfraPausedTicks,
                  (unsigned long long)itlInfraSumPkIn, (unsigned long long)itlInfraSumByIn,
                  (unsigned long long)itlInfraSumPkOut, (unsigned long long)itlInfraSumByOut,
                  (unsigned long long)itlInfraSumTxPk[0], (unsigned long long)itlInfraSumTxPk[1],
@@ -2723,7 +2797,7 @@ void AirportItlwm::watchdogAction(IOTimerEventSource *timer)
         static_cast<ItlAWDLInterface *>(fAWDLInterface)->runPeerCache();   // also from the AW-start timer
 #endif
     if (!itlAwStartState) {   // started once, from the watchdog
-        itlAwStartState = itlResFlag("-itlawstart", 0x1) ? 2 : 1;
+        itlAwStartState = (itlResFlag("-itlawstart", 0x1) || itlAWDLFollowAwWanted()) ? 2 : 1;
         if (itlAwStartState == 2 && fWatchdogWorkLoop) {
             itlAwStartTimer = IOTimerEventSource::timerEventSource(this, itlAwStartFire);
             if (itlAwStartTimer && fWatchdogWorkLoop->addEventSource(itlAwStartTimer) == kIOReturnSuccess) {
@@ -3868,6 +3942,16 @@ getCARD_CAPABILITIES(OSObject *object,
     // WCL uses this capability together with the BSS HE IE for PHY reporting.
     if (caps & IEEE80211_C_HE)
         cd->capabilities[17] |= 0x80;
+    // Native WCL is6GSupported reads capability byte 11, bit 6 (Ersiter/Eric-AirportItlwm 8a66d05).
+    // Set only when the HAL actually built a 6 GHz channel (-itlwm6g and firmware support).
+    {
+        auto *hic = fHalService->get80211Controller();
+        for (unsigned i = IEEE80211_6GHZ_CHAN_FIRST_IDX; i <= IEEE80211_6GHZ_CHAN_LAST_IDX; ++i)
+            if (IEEE80211_IS_CHAN_6GHZ(&hic->ic_channels[i]) && hic->ic_channels[i].ic_freq) {
+                cd->capabilities[11] |= 0x40;
+                break;
+            }
+    }
 #else
     cd->capabilities[2] = 0xFF; // BURST, WME, SHORT_GI_40MHZ, SHORT_GI_20MHZ, WOW, TSN, ?, ?
     cd->capabilities[3] = 0x2B;
@@ -4368,6 +4452,7 @@ void AirportItlwm::setPowerStateOff()
 {
     XYLog("%s\n", __FUNCTION__);
     pmPowerState = kPowerStateOff;
+    itlSystemSleeping = true;   // itlwm-audit: the stop that follows is a system-sleep stop
 #ifdef AIRPORT_WCL
     if (lidWakeEnabled) {
         sleepRadioGeneration = __atomic_load_n(&radioOffGeneration, __ATOMIC_ACQUIRE);
@@ -4462,6 +4547,7 @@ void AirportItlwm::setPowerStateOn()
 {
     XYLog("%s\n", __FUNCTION__);
     pmPowerState = kPowerStateOn;
+    itlSystemSleeping = false;   // itlwm-audit
 #ifdef AIRPORT_WCL
     if (lidWakeEnabled)
         restoreLidRadio();

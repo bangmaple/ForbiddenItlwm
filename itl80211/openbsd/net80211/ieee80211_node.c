@@ -76,6 +76,14 @@ void ieee80211_node_copy(struct ieee80211com *, struct ieee80211_node *,
 void ieee80211_choose_rsnparams(struct ieee80211com *);
 u_int8_t ieee80211_node_getrssi(struct ieee80211com *,
                                 const struct ieee80211_node *);
+#ifdef AIRPORT_WCL
+/* wifiperf3 0x200: roam scans that ran with the BSSID pin lifted, leaves for a stronger node, and the last
+ * leave: old/new RSSI (dB above the noise floor scale of ni_rssi) and old/new channel. Read by ITLAudit. */
+uint32_t itlRoamScans, itlRoamTriggers;
+int itlRoamLast[4];
+#define ITL_ROAM_MARGIN_DB 8    /* new node must be this much stronger: no ping-pong between two nodes */
+#define ITL_ROAM_FAIL_CAP  20   /* weak link: roam scan at least every 10.5 s (500 ms x (fail + 1)), not 180 s */
+#endif
 int ieee80211_node_checkrssi(struct ieee80211com *,
                              const struct ieee80211_node *);
 int ieee80211_ess_is_better(struct ieee80211com *ic, struct ieee80211_node *,
@@ -487,8 +495,8 @@ ieee80211_ess_calculate_score(struct ieee80211com *ic,
     if (ni->ni_capinfo & IEEE80211_CAPINFO_PRIVACY)
         score += 4;
     
-    /* 5GHz with a good signal */
-    if (IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) &&
+    /* 5 or 6GHz with a good signal */
+    if ((IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) || IEEE80211_IS_CHAN_6GHZ(ni->ni_chan)) &&
         ni->ni_rssi > min_5ghz_rssi)
         score += 2;
     
@@ -1418,7 +1426,8 @@ ieee80211_node_choose_bss(struct ieee80211com *ic, int bgscan,
             if (IEEE80211_IS_CHAN_2GHZ(ni->ni_chan) &&
                 (selbs2 == NULL || ni->ni_rssi > selbs2->ni_rssi))
                 selbs2 = ni;
-            else if (IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) &&
+            else if ((IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) ||
+                      IEEE80211_IS_CHAN_6GHZ(ni->ni_chan)) &&
                      (selbs5 == NULL || ni->ni_rssi > selbs5->ni_rssi))
                 selbs5 = ni;
         } else if (selbs == NULL || ni->ni_rssi > selbs->ni_rssi)
@@ -1547,7 +1556,42 @@ ieee80211_end_scan(struct _ifnet *ifp)
     if (!bgscan && ic->ic_opmode == IEEE80211_M_STA)
         ieee80211_switch_ess(ic);
     
+#ifdef AIRPORT_WCL
+    /*
+     * wifiperf3 itlaudit 0x200: macOS (WCL) joins with a pinned BSSID and has no roam engine of its own
+     * (ROAM_PROFILE_CONFIG/SET_ROAM_LOCK are firmware features), so a Mac stayed on a weak mesh node until
+     * the link died. For the roam scan every BSS of the same network competes. A native switch would be torn
+     * down by WCL's "link down indication" leave anyway, so we leave cleanly and WCL's join manager rejoins
+     * the strongest node from its own fresh scan.
+     */
+    const bool roamPinned = roamscan && ic->ic_roam_reconnect && (ic->ic_flags & IEEE80211_F_DESBSSID);
+    if (roamPinned)
+        ic->ic_flags &= ~IEEE80211_F_DESBSSID;
+#endif
     selbs = ieee80211_node_choose_bss(ic, bgscan, &curbs);
+#ifdef AIRPORT_WCL
+    if (roamPinned) {
+        ic->ic_flags |= IEEE80211_F_DESBSSID;
+        ++itlRoamScans;
+        /* Against the live RSSI of the current BSS: walking away, its beacon may be missing from the scan. */
+        if (selbs && ieee80211_node_cmp(ic->ic_bss, selbs) != 0 &&
+            selbs->ni_rssi >= ic->ic_bss->ni_rssi + ITL_ROAM_MARGIN_DB) {
+            itlRoamLast[0] = ic->ic_bss->ni_rssi; itlRoamLast[1] = selbs->ni_rssi;
+            itlRoamLast[2] = ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan);
+            itlRoamLast[3] = ieee80211_chan2ieee(ic, selbs->ni_chan);
+            ++itlRoamTriggers;
+            ic->ic_flags &= ~(IEEE80211_F_BGSCAN | IEEE80211_F_DISABLE_BG_AUTO_CONNECT);
+            ic->ic_bgscan_fail = 0;
+            /* Don't let net80211 rejoin the pinned (old) BSS by itself; WCL owns the rejoin. */
+            ic->ic_wcl_join_requested = false;
+            ic->ic_deauth_reason = IEEE80211_REASON_AUTH_LEAVE;
+            IEEE80211_SEND_MGMT(ic, ic->ic_bss, IEEE80211_FC0_SUBTYPE_DEAUTH, IEEE80211_REASON_AUTH_LEAVE);
+            ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+            return;
+        }
+        selbs = curbs;   /* not clearly better: stay; the branch below backs the next roam scan off */
+    }
+#endif
     if (bgscan) {
         struct ieee80211_node_switch_bss_arg *arg;
         
@@ -1570,7 +1614,11 @@ ieee80211_end_scan(struct _ifnet *ifp)
          * and make background scans less frequent.
          */
         if (selbs == curbs) {
-            if (ic->ic_bgscan_fail < IEEE80211_BGSCAN_FAIL_MAX)
+            if (ic->ic_bgscan_fail < IEEE80211_BGSCAN_FAIL_MAX
+#ifdef AIRPORT_WCL
+                && (!ic->ic_roam_reconnect || ic->ic_bgscan_fail < ITL_ROAM_FAIL_CAP)
+#endif
+                )
                 ic->ic_bgscan_fail++;
             ic->ic_flags &= ~IEEE80211_F_BGSCAN;
             /*
@@ -3309,9 +3357,11 @@ ieee80211_node_leave_vht(struct ieee80211com *ic, struct ieee80211_node *ni)
 /*
  * Handle an HT STA leaving an HT network.
  */
-void
-ieee80211_node_leave_ht(struct ieee80211com *ic, struct ieee80211_node *ni)
+/* wifiperf5n: Block Ack records freed on the RX gate (ieee80211_gated); node leave runs on task threads too */
+static void
+ieee80211_node_free_ba(void *arg)
 {
+    struct ieee80211_node *ni = (struct ieee80211_node *)arg;
     struct ieee80211_rx_ba *ba;
     u_int8_t tid;
     int i;
@@ -3321,6 +3371,7 @@ ieee80211_node_leave_ht(struct ieee80211com *ic, struct ieee80211_node *ni)
     ieee80211_ba_free(ni);
     for (tid = 0; tid < IEEE80211_NUM_TID; tid++) {
         ba = &ni->ni_rx_ba[tid];
+        ba->ba_gapwait = 0;
         if (ba->ba_buf != NULL) {
             for (i = 0; i < IEEE80211_BA_MAX_WINSZ; i++)
                 mbuf_freem(ba->ba_buf[i].m);
@@ -3328,7 +3379,12 @@ ieee80211_node_leave_ht(struct ieee80211com *ic, struct ieee80211_node *ni)
             ba->ba_buf = NULL;
         }
     }
-    
+}
+
+void
+ieee80211_node_leave_ht(struct ieee80211com *ic, struct ieee80211_node *ni)
+{
+    ieee80211_gated(ieee80211_node_free_ba, ni);
     ieee80211_clear_htcaps(ni);
 }
 

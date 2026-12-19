@@ -58,6 +58,27 @@ int timeout_add_usec(CTimeout **to, int usecs)
     return timeout_add_msec(to, (int) usecs / 1000);
 }
 
+/*
+ * wifiperf5n: run fn(arg) on the driver's main work loop gate, where the RX interrupt source and every CTimeout callback
+ * already run. Block Ack teardown is called from task threads (iwx_ba_task, newstate), which are not gated; freeing
+ * ba_buf there raced the RX path, which then armed ba_gap_to on a freed buffer (12-17 19:24 NULL deref in
+ * ieee80211_input_ba_gap_timeout). Already in the gate (RX path, timers) -> direct call.
+ */
+static IOReturn ieee80211_gated_tramp(OSObject *, void *a0, void *a1, void *, void *)
+{
+    ((void (*)(void *))a0)(a1);
+    return kIOReturnSuccess;
+}
+
+void ieee80211_gated(void (*fn)(void *), void *arg)
+{
+    if (_fWorkloop == NULL || _fCommandGate == NULL || _fWorkloop->inGate()) {
+        fn(arg);
+        return;
+    }
+    _fCommandGate->runAction(ieee80211_gated_tramp, (void *)fn, arg);
+}
+
 int timeout_del(CTimeout **to)
 {
     //    IOLog("timeout_del\n");

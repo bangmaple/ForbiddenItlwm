@@ -43,6 +43,8 @@
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <He6Ghz.hpp>
+#include <ItlQosGuard.hpp>
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/mbuf.h>
@@ -642,12 +644,20 @@ fallback:
         struct ieee80211_tx_ba *ba;
         tid = ieee80211_classify(ic, m);
         ba = &ni->ni_tx_ba[tid];
-        /* We use QoS data frames for aggregation only. */
-        if (ba->ba_state != IEEE80211_BA_AGREED) {
+        /*
+         * We use QoS data frames for aggregation only, except with
+         * -itlmldqos on MLD firmware, which runs TX block ack itself
+         * (ItlQosGuard.hpp): then QoS data to the router, no host ADDBA.
+         */
+        const ItlQosGuard::Encap qe = ItlQosGuard::encap(
+            ba->ba_state == IEEE80211_BA_AGREED, ic->ic_mld_qos != 0,
+            ic->ic_no_host_addba != 0, ni == ic->ic_bss, ni->ni_port_valid != 0,
+            (ic->ic_caps & IEEE80211_C_TX_AMPDU_SETUP_IN_RS) == 0 &&
+            ieee80211_can_use_ampdu(ic, ni));
+        if (!qe.qos) {
             hdrlen = sizeof(struct ieee80211_frame);
             addqos = 0;
-            if ((ic->ic_caps & IEEE80211_C_TX_AMPDU_SETUP_IN_RS) == 0 &&
-                ieee80211_can_use_ampdu(ic, ni))
+            if (qe.hostAddba)
                 ieee80211_node_trigger_addba_req(ni, tid);
         } else {
             hdrlen = sizeof(struct ieee80211_qosframe);
@@ -812,7 +822,7 @@ ieee80211_add_ds_params(u_int8_t *frm, struct ieee80211com *ic,
 {
 	*frm++ = IEEE80211_ELEMID_DSPARMS;
     *frm++ = 1;
-    *frm++ = ieee80211_chan2ieee(ic, ni->ni_chan);
+    *frm++ = ieee80211_chan2number(ic, ni->ni_chan);
     return frm;
 }
 
@@ -1368,6 +1378,23 @@ ieee80211_add_hecaps(uint8_t *frm, struct ieee80211com *ic)
     return frm;
 }
 
+/*
+ * HE 6 GHz Band Capabilities element (IEEE 802.11ax-2021 9.4.2.263, element
+ * extension 59), mandatory in an association request on 6 GHz, where it
+ * stands in for the A-MPDU and MPDU limits of the HT/VHT elements. Built
+ * from our own HT/VHT values as Linux ieee80211_put_he_6ghz_cap() does.
+ */
+u_int8_t *
+ieee80211_add_he_6ghz_capa(u_int8_t *frm, struct ieee80211com *ic)
+{
+    const uint16_t capa = ItlHe6::bandCapa(ic->ic_ampdu_params, ic->ic_vhtcaps, ic->ic_htcaps);
+    *frm++ = IEEE80211_ELEMID_EXTENSION;
+    *frm++ = 3;
+    *frm++ = IEEE80211_ELEMID_EXT_HE_6GHZ_CAPA;
+    LE_WRITE_2(frm, capa);
+    return frm + 2;
+}
+
 #ifndef IEEE80211_STA_ONLY
 /*
  * Add an HT Operation element to a frame (see 7.3.2.58).
@@ -1377,7 +1404,7 @@ ieee80211_add_htop(u_int8_t *frm, struct ieee80211com *ic)
 {
 	*frm++ = IEEE80211_ELEMID_HTOP;
     *frm++ = 22;
-    *frm++ = ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan);
+    *frm++ = ieee80211_chan2number(ic, ic->ic_bss->ni_chan);
     *frm++ = ic->ic_bss->ni_htop0;
     LE_WRITE_2(frm, ic->ic_bss->ni_htop1); frm += 2;
     LE_WRITE_2(frm, ic->ic_bss->ni_htop2); frm += 2;
@@ -1742,8 +1769,10 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 	u_int8_t *frm;
 	u_int16_t capinfo;
 	/* VHT is only defined for 5 GHz; do not advertise it on 2.4 GHz. */
+	/* Neither HT nor VHT elements go out on 6 GHz (Linux mlme.c does the same). */
+	const int six = IEEE80211_IS_CHAN_6GHZ(ni->ni_chan);
 	int vht_on = (ic->ic_flags & IEEE80211_F_VHTON) &&
-	    !IEEE80211_IS_CHAN_2GHZ(ni->ni_chan);
+	    !IEEE80211_IS_CHAN_2GHZ(ni->ni_chan) && !six;
 
 	m = ieee80211_getmgmt(MBUF_DONTWAIT, MT_DATA,
 	    2 + 2 +
@@ -1767,6 +1796,7 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 	    ((ic->ic_flags & IEEE80211_F_HTON) ? sizeof(struct ieee80211_ie_htcap) + sizeof(struct ieee80211_wme_info) : 0) +
         (vht_on ? sizeof(struct ieee80211_ie_vhtcap) + 2 : 0) +
         ((ic->ic_flags & IEEE80211_F_HEON) ? (sizeof(struct ieee80211_he_cap_elem) + 2 + 1 + sizeof(struct ieee80211_he_mcs_nss_supp) + IEEE80211_HE_PPE_THRES_MAX_LEN) : 0)
+        + (six ? 2 + 1 + 2 : 0)     /* HE 6 GHz Band Capabilities */
         + 9
 	);
 	if (m == NULL)
@@ -1823,7 +1853,8 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 		frm = ieee80211_add_wpa(frm, ic, ni);
 	}
 	if (ic->ic_flags & IEEE80211_F_HTON) {
-		frm = ieee80211_add_htcaps(frm, ic);
+		if (!six)
+			frm = ieee80211_add_htcaps(frm, ic);
 		frm = ieee80211_add_wme_info(frm, ic);
 	}
     
@@ -1833,6 +1864,8 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
     ni->ni_he_requested = ieee80211_he_supported(ic, ni);
     if (ni->ni_he_requested)
         frm = ieee80211_add_hecaps(frm, ic);
+    if (six && ni->ni_he_requested)
+        frm = ieee80211_add_he_6ghz_capa(frm, ic);
     /*
      * Append the Apple Device IE (OUI 00:17:f2, type 0x0a, TLV 0x00 len 1 val 0x04),
      * matching WCLWnmAgent::addAppleDeviceIE. iOS Personal Hotspot in hidden Instant

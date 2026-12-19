@@ -24,7 +24,7 @@ p=r'''
 #include <cstring>
 #include <cstdio>
 #include <initializer_list>
-static uint32_t htole32(uint32_t x){return x;}
+static uint32_t htole32(uint32_t x){return x;}static uint32_t le32toh(uint32_t x){return x;}static uint32_t awdlNoPromisc43Strips=0;static bool awdlNoOverlap47On=false;static uint32_t awdlNoOverlap47Blocked=0;template<class T> static bool awdlNoOverlap47Avoid(T*,unsigned){return false;}
 #define IEEE80211_ADDR_COPY(a,b) memcpy(a,b,6)
 #define IWX_FW_CMD_ID_AND_COLOR(a,b) ((a)|((b)<<8))
 #define IEEE80211_IS_CHAN_2GHZ(p) ((p)->number<15)
@@ -38,7 +38,13 @@ static unsigned ieee80211_chan2ieee(ieee80211com*,const ieee80211_channel *p){re
 struct iwx_mac_ctx_cmd { uint32_t id_and_color,action,mac_type,tsf_id; uint8_t node_addr[6],bssid_addr[6];uint32_t cck_rates,ofdm_rates,filter_flags; struct { uint32_t is_assoc,bi,bi_reciprocal,dtim_interval,dtim_reciprocal,listen_interval,assoc_id; } sta; };
 enum { IWX_FW_CTXT_ACTION_ADD=1,IWX_FW_CTXT_ACTION_MODIFY=2,IWX_FW_CTXT_ACTION_REMOVE=3,IWX_FW_MAC_TYPE_LISTENER=4,IWX_FW_MAC_TYPE_P2P_DEVICE=6,IWX_FW_MAC_TYPE_P2P_STA=7,IWX_TSF_ID_B=1,IWX_MAC_CONTEXT_CMD=77,kAwdlCoexMacId=1,kCoexBaTxAsking=1,kCoexBaTxAgreed=2 };
 enum { IWX_MAC_FILTER_IN_PROMISC=1,IWX_MAC_FILTER_IN_CONTROL_AND_MGMT=2,IWX_MAC_FILTER_ACCEPT_GRP=4,IWX_MAC_FILTER_IN_BEACON=64,IWX_MAC_FILTER_IN_PROBE_REQUEST=4096 };
-static bool awdlCoexAddrKnown=true,awdlCoexBaFilterOff=false,awdlCoexBaTxEnabled=true,awdlCoexPromiscLive=false,awdlCoexPromiscUncertain=false;
+static bool awdlCoexAddrKnown=true,awdlCoexBaFilterOff=false,awdlCoexBaTxEnabled=true,awdlCoexPromiscLive=false,awdlCoexPromiscUncertain=false,awdlNoPromisc26=false;static uint32_t awdlFilter27=0,awdlFilter27Applied=0;static bool awdlFilterKeep28=false,awdlFilterWin28=false,awdlFixDfs2WinOpen=false,awdlFixDfs2WinPending=false;static bool awdlFilterRoc29=false,awdlFilterRoc29Want=false;
+#define IWX_MCAST_FILTER_CMD 0xd0
+#ifndef roundup
+#define roundup(x, y) ((((x) + ((y) - 1)) / (y)) * (y))
+#endif
+struct iwx_mcast_filter_cmd { uint8_t filter_own, port_id, count, pass_all, bssid[6], reserved[2]; };
+static bool awdlPromiscGate31On=false,awdlPromiscGate31Allowed=false;static bool awdlPromiscGate32On=false;static uint32_t awdlMacType31=0;static bool awdlMcastPort30=false;static int awdlMcastPort30Gen=-1;static uint32_t awdlMcastPort30Sends=0,awdlMcastPort30Errors=0,awdlMcastPort30LastErr=0;
 // -itlslotdiag is off in this harness; the MAC command only notes filter changes when it is on.
 static bool awdlSlotDiag=false; static struct { void noteEvent(uint64_t,char,uint8_t){} } awdlSlotDiagState;
 static uint32_t awdlCoexToken=1;static unsigned awdlCoexFilter=3;

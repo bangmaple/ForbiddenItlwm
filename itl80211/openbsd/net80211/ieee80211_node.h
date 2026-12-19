@@ -475,8 +475,12 @@ struct ieee80211_node {
     uint16_t        ni_he_oper_nss_set;
     uint8_t         ni_he_optional[9];
     uint8_t         ni_he_mu_edca[13]; /* QoS info + four AC records */
+    uint16_t        ni_he_6ghz_capa;   /* AP's HE 6 GHz Band Capabilities (ext 59), 0 = absent */
     uint32_t        ni_he_txrate_kbps; /* Last firmware HE SU rate, 0 if unknown */
     uint8_t         ni_he_tx_nss;
+    /* wifiperf -itltxrate: last rate_n_flags (v2) the firmware used towards this node, and its kbit/s; 0 = none */
+    uint32_t        ni_fw_txrnf;
+    uint32_t        ni_fw_txkbps;
     uint8_t         ni_he_requested; /* HE capabilities sent in association request */
     
 	/* Timeout handlers which trigger Tx Block Ack negotiation. */
@@ -736,6 +740,7 @@ void ieee80211_setup_vhtopmode(struct ieee80211_node *, const uint8_t *);
 void ieee80211_clear_vhtcaps(struct ieee80211_node *);
 int ieee80211_setup_hecaps(struct ieee80211_node *, const uint8_t *,
                            uint8_t);
+int ieee80211_he_6ghz_chandef(struct ieee80211com *, struct ieee80211_node *);
 int ieee80211_setup_heop(struct ieee80211_node *, const uint8_t *,
     uint8_t);
 int ieee80211_setup_rates(struct ieee80211com *,

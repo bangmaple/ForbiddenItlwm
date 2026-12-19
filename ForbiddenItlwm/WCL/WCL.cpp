@@ -17,6 +17,13 @@
 #include <crypto/sha1.h>
 #include <WCLScanDiag.hpp>
 
+// AirportWCL band index for a HAL channel (chanspec band bits, channel lists).
+static unsigned wclChannelBand(const ieee80211_channel *channel)
+{
+    return IEEE80211_IS_CHAN_6GHZ(channel) ? AirportWCL::kBand6GHz :
+        IEEE80211_IS_CHAN_5GHZ(channel) ? AirportWCL::kBand5GHz : AirportWCL::kBand2GHz;
+}
+
 extern IOCommandGate *_fCommandGate;
 
 namespace {
@@ -306,8 +313,10 @@ IOReturn AirportItlwmSkywalkInterface::wclCommandBody(OSObject *, void *a0, void
                 if (!isset(ic->ic_chan_active, i) || !channel->ic_freq)
                     continue;
                 auto &entry = info->channels[info->count++];
-                entry.channel = i;
-                entry.channelSpec = uint16_t(i | (IEEE80211_IS_CHAN_5GHZ(channel) ? 0xd000 : 0x1000));
+                entry.channel = uint8_t(ieee80211_chan2number(ic, channel));
+                entry.channelSpec = AirportWCL::channelSpec20(entry.channel, wclChannelBand(channel));
+                if (IEEE80211_IS_CHAN_6GHZ(channel))
+                    info->supports6GHz = 1;
                 if (channel->ic_flags & IEEE80211_CHAN_DFS)
                     entry.flags |= 2;
                 if (channel->ic_flags & IEEE80211_CHAN_PASSIVE)
@@ -413,7 +422,7 @@ static void wclScanPublish(IOService *service, const char *last)
     if (last)
         service->setProperty("ItlwmScanLast", last);
 }
-static uint32_t wclScanPreempts, wclFastLaneRequests;
+static uint32_t wclScanPreempts, wclFastLaneRequests, wclScanAborts;
 
 IOReturn AirportItlwmSkywalkInterface::beginWCLScan(apple80211ScanRequest *request)
 {
@@ -504,6 +513,25 @@ IOReturn AirportItlwmSkywalkInterface::startWCLScan(apple80211ScanRequest *reque
             ++wclScanStats.stateError;
             return kIOReturnError;
         }
+    } else {
+        // -itlwclscan (v5p): the pass under way is the driver's own all-channel scan (iwx_init's, after a wake)
+        // or the preempted request's, and this request waited for its end (~2.4 s for two channels, 12-18).
+        // Abort it: its SCAN_DONE is skipped and net80211's next pass scans this request's channels.
+        static int8_t abortOn = -1;
+        if (abortOn < 0) {
+            int dummy = 0;
+            abortOn = PE_parse_boot_argn("-itlwclscan", &dummy, sizeof(dummy)) ? 1 : 0;
+            if (abortOn)
+                instance->setProperty("ItlwmWCLScanAborts", wclScanAborts, 32);
+        }
+        if (abortOn) {
+            const bool skip = scanSkipCompletion;
+            scanSkipCompletion = true;   // before the command: its wait drops the gate
+            if (fHalService->abortStationScan() == kIOReturnSuccess)
+                instance->setProperty("ItlwmWCLScanAborts", ++wclScanAborts, 32);
+            else
+                scanSkipCompletion = skip;
+        }
     }
     ++wclScanStats.accepted;
     {
@@ -568,8 +596,11 @@ void AirportItlwmSkywalkInterface::publishWCLBeacon(const ieee80211_node *node, 
     ieee80211com *ic = fHalService->get80211Controller();
     if (!node->ni_chan || node->ni_chan == IEEE80211_CHAN_ANYC)
         return;
+    // channel: ic_channels[] index (the WCL scan bitmap uses it); number: what macOS sees.
     unsigned channel = ieee80211_chan2ieee(ic, node->ni_chan);
-    if (!channel || channel > 196)
+    const unsigned number = ieee80211_chan2number(ic, node->ni_chan);
+    if (!channel || channel > IEEE80211_CHAN_MAX || !number || number > 233 ||
+        (!IEEE80211_IS_CHAN_6GHZ(node->ni_chan) && number > 196))
         return;
     size_t size = sizeof(AirportWCL::BeaconMetadata) + length;
     auto metadata = static_cast<AirportWCL::BeaconMetadata *>(IOMalloc(size));
@@ -577,8 +608,8 @@ void AirportItlwmSkywalkInterface::publishWCLBeacon(const ieee80211_node *node, 
         return;
     *metadata = {};
     metadata->ieLength = uint32_t(length);
-    metadata->channelSpec = uint16_t(channel | (IEEE80211_IS_CHAN_5GHZ(node->ni_chan) ? 0xd000 : 0x1000));
-    metadata->channel = channel;
+    metadata->channelSpec = AirportWCL::channelSpec20(number, wclChannelBand(node->ni_chan));
+    metadata->channel = number;
     uint32_t ssidLength = node->ni_esslen;
     const uint8_t *ssid = node->ni_essid;
     if (ssidLength == 0 && wclHasHiddenSsid &&
@@ -909,7 +940,9 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     wclAssociatedBeacons = 0;
     bzero(wclBeaconInfo, sizeof(wclBeaconInfo));
     disassocIsVoluntary = false;
-    joinTimer->setTimeoutMS(30000);
+    // wifiperf3 0x200: net80211 never reports a pinned BSS that isn't heard or doesn't answer; only this timer
+    // ends the attempt. WCL gives the whole candidate list 35 s, so 30 s on a stale node left no time for the next.
+    joinTimer->setTimeoutMS(ic->ic_roam_reconnect ? 10000 : 30000);
     if (ic->ic_state != IEEE80211_S_SCAN && ic->ic_newstate(ic, IEEE80211_S_SCAN, -1)) {
         joinPending = false;
         joinTimer->cancelTimeout();
@@ -1356,6 +1389,8 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                 memcpy(event.bssid, joinBSSID, 6);
                 event.driverStatus = event.status ? kIOReturnError : kIOReturnSuccess;
                 assocNotified = !event.status;
+                if (assocNotified && ic->ic_roam_reconnect)
+                    joinTimer->setTimeoutMS(30000);   // associated: the handshake / 802.1X keeps the full time
                 wclPost(AirportWCL::AssocComplete, &event, sizeof(event), true);
                 if (event.status)
                     finishWCLJoin(event.status, 0, kIOReturnError);
@@ -1595,7 +1630,7 @@ IOReturn AirportItlwmSkywalkInterface::copyWCLChannels(void *data)
         const ieee80211_channel *channel = &ic->ic_channels[i];
         if (!isset(ic->ic_chan_active, i) || !channel->ic_freq)
             continue;
-        AirportWCL::appendChannel(*info, i, IEEE80211_IS_CHAN_5GHZ(channel),
+        AirportWCL::appendChannel(*info, ieee80211_chan2number(ic, channel), wclChannelBand(channel),
             channel->ic_flags & IEEE80211_CHAN_DFS,
             channel->ic_flags & IEEE80211_CHAN_PASSIVE,
             IEEE80211_IS_CHAN_HT40(channel) || IEEE80211_IS_CHAN_VHT40(channel),
