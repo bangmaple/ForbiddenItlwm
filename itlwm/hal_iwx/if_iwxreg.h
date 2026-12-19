@@ -1419,6 +1419,7 @@ enum iwx_msix_ivar_for_cause {
 #define IWX_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG    32
 #define IWX_UCODE_TLV_CAPA_TLC_OFFLOAD                  43
 #define IWX_UCODE_TLV_CAPA_DYNAMIC_QUOTA                44
+#define IWX_UCODE_TLV_CAPA_COEX_SCHEMA_2                45   /* wifi-btcoex: Linux fw/file.h */
 #define IWX_UCODE_TLV_CAPA_ULTRA_HB_CHANNELS        48
 #define IWX_UCODE_TLV_CAPA_CS_MODIFY                49
 #define IWX_UCODE_TLV_CAPA_SET_LTR_GEN2             50

@@ -53,6 +53,7 @@
 #include <sys/endian.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
+#include <ItlBandSteer.h>
 #include <sys/tree.h>
 
 #include <net/if.h>
@@ -80,6 +81,7 @@ u_int8_t ieee80211_node_getrssi(struct ieee80211com *,
 /* wifiperf3 0x200: roam scans that ran with the BSSID pin lifted, leaves for a stronger node, and the last
  * leave: old/new RSSI (dB above the noise floor scale of ni_rssi) and old/new channel. Read by ITLAudit. */
 uint32_t itlRoamScans, itlRoamTriggers;
+uint32_t itlBandChecks, itlBandSteers;   /* wifi-btcoex: 2.4 GHz band checks that stayed / left for 5 GHz */
 int itlRoamLast[4];
 #define ITL_ROAM_MARGIN_DB 8    /* new node must be this much stronger: no ping-pong between two nodes */
 #define ITL_ROAM_FAIL_CAP  20   /* weak link: roam scan at least every 10.5 s (500 ms x (fail + 1)), not 180 s */
@@ -1574,8 +1576,14 @@ ieee80211_end_scan(struct _ifnet *ifp)
         ic->ic_flags |= IEEE80211_F_DESBSSID;
         ++itlRoamScans;
         /* Against the live RSSI of the current BSS: walking away, its beacon may be missing from the scan. */
+        const int cur24 = IEEE80211_IS_CHAN_2GHZ(ic->ic_bss->ni_chan);
+        const int steer5 = selbs && ieee80211_node_cmp(ic->ic_bss, selbs) != 0 &&
+            itl_steer_to_5ghz(cur24, IEEE80211_IS_CHAN_5GHZ(selbs->ni_chan) || IEEE80211_IS_CHAN_6GHZ(selbs->ni_chan),
+                              selbs->ni_rssi, ic->ic_max_rssi, IEEE80211_RSSI_THRES_RATIO_5GHZ);
         if (selbs && ieee80211_node_cmp(ic->ic_bss, selbs) != 0 &&
-            selbs->ni_rssi >= ic->ic_bss->ni_rssi + ITL_ROAM_MARGIN_DB) {
+            (steer5 || selbs->ni_rssi >= ic->ic_bss->ni_rssi + ITL_ROAM_MARGIN_DB)) {
+            if (steer5)
+                ++itlBandSteers;
             itlRoamLast[0] = ic->ic_bss->ni_rssi; itlRoamLast[1] = selbs->ni_rssi;
             itlRoamLast[2] = ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan);
             itlRoamLast[3] = ieee80211_chan2ieee(ic, selbs->ni_chan);
@@ -1588,6 +1596,11 @@ ieee80211_end_scan(struct _ifnet *ifp)
             IEEE80211_SEND_MGMT(ic, ic->ic_bss, IEEE80211_FC0_SUBTYPE_DEAUTH, IEEE80211_REASON_AUTH_LEAVE);
             ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
             return;
+        }
+        /* wifi-btcoex: a band check that found no 5 GHz node waits twice as long next time (2 -> 32 min). */
+        if (cur24 && (*ic->ic_node_checkrssi)(ic, ic->ic_bss)) {
+            ic->ic_band_steer_ms = itl_steer_next_ms(ic->ic_band_steer_ms);
+            ++itlBandChecks;
         }
         selbs = curbs;   /* not clearly better: stay; the branch below backs the next roam scan off */
     }
