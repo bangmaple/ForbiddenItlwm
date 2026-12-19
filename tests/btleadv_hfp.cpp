@@ -63,7 +63,22 @@ static void testAnswers() {
     uint8_t other[6] = {0x0e, 4, 1, 0x28, 0x04, 0x00};
     assert(!swallowInjectedComplete(other, 6, kOpLeExtScanEnable, pending) && pending == 1);
     uint8_t rbs[14] = {0x0e, 0x0b, 1, 0x05, 0x10, 0x00, 0xfd, 0x03, 0x60, 0x08, 0x00, 0x08, 0x00};
+    assert(scoBufferNote(rbs, 14) == (0x60u | 8u << 8));   // read before the clamp, as kern_start does
     assert(clampScoBufferSize(rbs, 14) && rbs[8] == 60 && !clampScoBufferSize(rbs, 14));
+    assert(scoBufferNote(rbs, 12) == 0 && scoBufferNote(cc2, 6) == 0);
+    rbs[5] = 0x01;
+    assert(scoBufferNote(rbs, 14) == 0);   // failed Read Buffer Size
+}
+
+static void testSyncConnParams() {
+    // Synchronous Connection Complete: status 0, handle 0x101, BD_ADDR, eSCO, Tx_Interval 12, WeSCO 2,
+    // Rx/Tx length 60, air mode 3 (transparent).
+    uint8_t e[19] = {0x2c, 17, 0x00, 0x01, 0x01, 1, 2, 3, 4, 5, 6, 0x02, 12, 2, 60, 0, 60, 0, 0x03};
+    uint32_t iv = 0, pl = 0;
+    assert(syncConnParams(e, 19, &iv, &pl) && iv == (12u | 2u << 8 | 3u << 16) && pl == (60u | 60u << 16));
+    assert(!syncConnParams(e, 18, &iv, &pl));
+    e[2] = 0x0d;
+    assert(!syncConnParams(e, 19, &iv, &pl));   // failed setup
 }
 
 static void testReframer() {
@@ -206,6 +221,7 @@ int main(int argc, char **argv) {
     testSwIrkVector();
     testSetupSync();
     testAnswers();
+    testSyncConnParams();
     testReframer();
     testHangup();
     if (argc > 1) testBluetoothd(argv[1]);
