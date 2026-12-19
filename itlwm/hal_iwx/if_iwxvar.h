@@ -751,7 +751,6 @@ struct iwx_softc {
 	int sc_fw_chunk_done;
 	int sc_init_complete;
 	/* PNVM_INIT_COMPLETE_NTFY status; ISR only stores it, load path publishes. */
-	uint32_t sc_pnvm_status;
 #define IWX_INIT_COMPLETE	0x01
 #define IWX_CALIB_COMPLETE	0x02
 #define IWX_PNVM_COMPLETE    0x04

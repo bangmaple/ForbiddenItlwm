@@ -259,6 +259,11 @@ static_assert(sizeof(ChannelInfo) == 0xc86, "ChannelInfo size");
 
 using ItlChannelsInfo::NativeChannelInfo;
 using ItlChannelsInfo::appendChannel;
+using ItlChannelsInfo::channelSpec20;
+using ItlChannelsInfo::ChannelBandIndex;
+using ItlChannelsInfo::kBand2GHz;
+using ItlChannelsInfo::kBand5GHz;
+using ItlChannelsInfo::kBand6GHz;
 
 struct TrafficCounters {
     uint64_t realtimeInfraTx;

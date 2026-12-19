@@ -10,10 +10,10 @@ Each target is a separate kext; never load one on the other macOS version."""
 import argparse,concurrent.futures,hashlib,os,plistlib,re,subprocess,sys
 from pathlib import Path
 R=Path(__file__).resolve().parents[1]
-NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.8.0'
+NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.1'
 # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
 TARGETS={
-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.8.0-alpha.1',skip=('macOS15','macOS14','macOS13')),
+    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.1-btcoex3',skip=('macOS15','macOS14','macOS13')),
     'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.8.0-alpha.1-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
     'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.8.0-alpha.1-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),

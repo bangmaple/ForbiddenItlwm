@@ -8405,6 +8405,7 @@ iwx_load_ucode_wait_alive(struct iwx_softc *sc)
     if (err) {
         ItlStartupFailure(sc->sc_pcitag, "hal:pnvm-load", err);
         return err;
+    }
 
     if (sc->sc_mtl && generation == sc->sc_generation) {
         iwx_ctxt_info_free_fw_img(sc);
@@ -23276,7 +23277,7 @@ int ItlIwx::
 iwx_umac_scan_v16(struct iwx_softc *sc, int bgscan)
 {
     /* v14's packed payload and WCL scan semantics are shared for this path. */
-    return iwx_umac_scan_v14(sc, bgscan);
+    return iwx_umac_scan_v14_and_above(sc, bgscan, 16);
 }
 
 void ItlIwx::
@@ -35282,10 +35283,7 @@ sc->sc_uc.uc_lmac_error_event_table[0] = le32toh(
             case IWX_MCC_UPDATE_CMD:
             case IWX_TIME_EVENT_CMD:
             case IWX_STATISTICS_CMD:
-            case IWX_SCD_QUEUE_CFG:
-            case IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_RX_BAID_CONFIG):
-            case IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_SCD_QUEUE_CONFIG):
-            case IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_SEC_KEY): {
+            case IWX_SCD_QUEUE_CFG: {
                 size_t pkt_len;
                 
                 if (qid != IWX_DQA_CMD_QUEUE ||

@@ -372,6 +372,7 @@ public:
     int    iwx_run_init_mvm_ucode(struct iwx_softc *, int);
     int    iwx_config_ltr(struct iwx_softc *);
     void    iwx_update_rx_desc(struct iwx_softc *, struct iwx_rx_ring *, int, int);
+    size_t iwx_rx_buf_used(struct iwx_softc *, const uint8_t *);
     int    iwx_rx_addbuf(struct iwx_softc *, int, int);
     int    iwx_rxmq_get_signal_strength(struct iwx_softc *, struct iwx_rx_mpdu_desc *);
     void    iwx_rx_rx_phy_cmd(struct iwx_softc *, struct iwx_rx_packet *,
