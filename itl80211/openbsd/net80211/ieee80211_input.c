@@ -451,7 +451,11 @@ ieee80211_inputm(struct _ifnet *ifp, mbuf_t m, struct ieee80211_node *ni,
                 timeout_del(&ic->ic_bgscan_timeout);
             else if (!timeout_pending(&ic->ic_bgscan_timeout) &&
                      (ic->ic_flags & IEEE80211_F_BGSCAN) == 0 &&
-                     (ic->ic_flags & IEEE80211_F_DESBSSID) == 0)
+                     ((ic->ic_flags & IEEE80211_F_DESBSSID) == 0
+#ifdef AIRPORT_WCL
+                      || ic->ic_roam_reconnect   // macOS always pins the BSSID; 0x200 roams anyway
+#endif
+                     ))
                 timeout_add_msec(&ic->ic_bgscan_timeout,
                                  500 * (ic->ic_bgscan_fail + 1));
         }
@@ -1045,6 +1049,7 @@ ieee80211_input_ba_gap_timeout(void *arg)
     struct ieee80211com *ic = ni->ni_ic;
     int s, skipped;
     
+    /* wifiperf5n: no guard needed; BA teardown now runs on the same gate as this timer and the RX path */
     ic->ic_stats.is_ht_rx_ba_window_gap_timeout++;
     
     s = splnet();
@@ -1802,6 +1807,13 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
      else
          bchan = ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan);
     chan = bchan;
+    /*
+     * bchan is an index into ic_channels[]. On 6 GHz it is not the channel
+     * number, and 6 GHz beacons carry no DS Parameter Set or HT Operation
+     * channel (those number 2.4/5 GHz channels), so keep the receive channel.
+     */
+    const int rx6ghz = bchan <= IEEE80211_CHAN_MAX &&
+        IEEE80211_IS_CHAN_6GHZ(&ic->ic_channels[bchan]);
     erp = 0;
     dtim_count = dtim_period = 0;
     while (frm + 2 <= efrm) {
@@ -1824,7 +1836,8 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
                     ic->ic_stats.is_rx_elem_toosmall++;
                     break;
                 }
-                chan = frm[2];
+                if (!rx6ghz)
+                    chan = frm[2];
                 break;
             case IEEE80211_ELEMID_XRATES:
                 xrates = frm;
@@ -1861,7 +1874,8 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
                     break;
                 }
                 htop = frm;
-                chan = frm[2];
+                if (!rx6ghz)
+                    chan = frm[2];
                 break;
             case IEEE80211_ELEMID_TIM:
                 if (frm[1] > 3) {
@@ -2875,6 +2889,7 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
     associd = LE_READ_2(frm); frm += 2;
     
     rates = xrates = edcaie = wmmie = htcaps = htop = vhtcap = vhtopmode = hecap = heopmode = NULL;
+    ni->ni_he_6ghz_capa = 0;
     while (frm + 2 <= efrm) {
         if (frm + 2 + frm[1] > efrm) {
             ic->ic_stats.is_rx_elem_toosmall++;
@@ -2934,6 +2949,9 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
                     case IEEE80211_ELEMID_EXT_HE_SPR:
                         break;
                     case IEEE80211_ELEMID_EXT_HE_6GHZ_CAPA:
+                        /* HE 6 GHz Band Capabilities: A-MPDU limits for 6 GHz (no HT element there). */
+                        if (frm[1] >= 3)
+                            ni->ni_he_6ghz_capa = LE_READ_2(frm + 3);
                         break;
                 }
                 break;
@@ -3338,15 +3356,25 @@ ieee80211_addba_req_accept(struct ieee80211com *ic, struct ieee80211_node *ni,
                           IEEE80211_STATUS_SUCCESS << 16 | ba->ba_token << 8 | tid);
 }
 
+/* wifiperf5n: the reordering buffer of a refused agreement, freed on the RX gate */
+static void
+ieee80211_addba_refuse_free(void *arg)
+{
+    struct ieee80211_rx_ba *ba = (struct ieee80211_rx_ba *)arg;
+    
+    ba->ba_gapwait = 0;
+    free(ba->ba_buf);
+    ba->ba_buf = NULL;
+    ba->ba_state = IEEE80211_BA_INIT;
+}
+
 void
 ieee80211_addba_req_refuse(struct ieee80211com *ic, struct ieee80211_node *ni,
                            uint8_t tid)
 {
     struct ieee80211_rx_ba *ba = &ni->ni_rx_ba[tid];
     
-    free(ba->ba_buf);
-    ba->ba_buf = NULL;
-    ba->ba_state = IEEE80211_BA_INIT;
+    ieee80211_gated(ieee80211_addba_refuse_free, ba);   /* wifiperf5n: on the RX gate */
     
     /* MLME-ADDBA.response */
     IEEE80211_SEND_ACTION(ic, ni, IEEE80211_CATEG_BA,

@@ -319,6 +319,23 @@ struct ieee80211_channel {
 #define IEEE80211_CHAN_VHT80    0x08000000 /* VHT80 channel */
 #define IEEE80211_CHAN_VHT160    0x10000000 /* VHT160 channel */
 #define IEEE80211_CHAN_VHT80_80    0x20000000 /* VHT80+80 channel */
+#define IEEE80211_CHAN_6GHZ    0x40000000 /* 6 GHz spectrum channel */
+
+/*
+ * 6 GHz channel numbers (1, 5, ... 233) overlap the 2.4 and 5 GHz numbers, so
+ * ic_channels[] is indexed by a channel *index*: 2.4/5 GHz channels sit at their
+ * own number, 6 GHz channel N at 181 + (N + 3) / 4 (182 .. 240). Use
+ * ieee80211_chan2ieee() for the index (bitmaps, ic_channels[]) and
+ * ieee80211_chan2number() for the number that goes on the air, to the firmware
+ * or to macOS. ieee80211_ieee2chanidx() maps a (number, band) pair back.
+ */
+#define IEEE80211_6GHZ_CHAN_FIRST_IDX   182
+#define IEEE80211_6GHZ_CHAN_LAST_IDX    240
+#define IEEE80211_6GHZ_CHAN2IDX(_n)     (181 + ((_n) + 3) / 4)
+#define IEEE80211_6GHZ_IDX2CHAN(_i)     (((_i) - 181) * 4 - 3)
+#define IEEE80211_6GHZ_VALID_CHAN(_n)   ((_n) >= 1 && (_n) <= 233 && (((_n) - 1) % 4) == 0)
+/* Preferred scanning channels: 5, 21, 37, ... 229 (IEEE 802.11ax-2021 26.17.2.3.3). */
+#define IEEE80211_6GHZ_IS_PSC(_n)       ((_n) >= 5 && (_n) <= 229 && (((_n) - 5) % 16) == 0)
 
 #define IEEE80211_CHAN_HT40    (IEEE80211_CHAN_HT40U | IEEE80211_CHAN_HT40D)
 #define IEEE80211_CHAN_HT    (IEEE80211_CHAN_HT20 | IEEE80211_CHAN_HT40)
@@ -329,7 +346,7 @@ struct ieee80211_channel {
                 | IEEE80211_CHAN_VHT160)
 
 #define IEEE80211_CHAN_ALL  \
-    (IEEE80211_CHAN_2GHZ | IEEE80211_CHAN_5GHZ | \
+    (IEEE80211_CHAN_2GHZ | IEEE80211_CHAN_5GHZ | IEEE80211_CHAN_6GHZ | \
     IEEE80211_CHAN_CCK | IEEE80211_CHAN_OFDM | IEEE80211_CHAN_PASSIVE | IEEE80211_CHAN_DYN | IEEE80211_CHAN_XR | \
     IEEE80211_CHAN_HT | IEEE80211_CHAN_VHT)
 
@@ -362,6 +379,8 @@ struct ieee80211_channel {
 	(((_c)->ic_flags & IEEE80211_CHAN_2GHZ) != 0)
 #define	IEEE80211_IS_CHAN_5GHZ(_c) \
 	(((_c)->ic_flags & IEEE80211_CHAN_5GHZ) != 0)
+#define	IEEE80211_IS_CHAN_6GHZ(_c) \
+	(((_c)->ic_flags & IEEE80211_CHAN_6GHZ) != 0)
 #define	IEEE80211_IS_CHAN_OFDM(_c) \
 	(((_c)->ic_flags & IEEE80211_CHAN_OFDM) != 0)
 #define	IEEE80211_IS_CHAN_CCK(_c) \
@@ -445,6 +464,7 @@ struct ieee80211com {
 				    struct ieee80211_node *, u_int8_t);
 	void			(*ic_updateprot)(struct ieee80211com *);
 	int			(*ic_bgscan_start)(struct ieee80211com *);
+	int			(*ic_scan_abort)(struct ieee80211com *);
     /* The channel width has changed (20<->2040) */
     void            (*ic_update_chw)(struct ieee80211com *);
     bool ic_hw_rfkill;    // -itlwmrfkillpower: hardware RF-kill asserted, reported to macOS as radio power off
@@ -452,6 +472,9 @@ struct ieee80211com {
     bool ic_wcl_mac_reconfig;
     bool ic_wcl_enterprise;
     bool ic_wcl_join_requested;
+    // wifiperf3 itlaudit 0x200 "roam": background-scan while joined to a pinned BSSID, and leave for a
+    // clearly stronger BSS of the same network so macOS's join manager rejoins there (mesh nodes).
+    bool ic_roam_reconnect;
     bool ic_wcl_scan_requested;
     bool ic_wcl_scan_active;
     uint8_t ic_wcl_scan_ssid_length;
@@ -555,6 +578,17 @@ struct ieee80211com {
 	int			ic_sae_pt_valid;
 	int			ic_sae_pwe_valid;
 	int			ic_wpa3;
+	/*
+	 * -itlwm6g on MLD firmware: HE is negotiated only with 6 GHz APs.
+	 * 0 everywhere else, so 2.4/5 GHz behave as without the flag.
+	 */
+	int			ic_he_6ghz_only;
+	/* wifiperf: -itltxrate (report the firmware's real TX rate), -itlmldhe (HE on every band with MLD firmware) */
+	int			ic_fw_txrate;
+	int			ic_he_mld;
+	/* qos21 -itlmldqos: QoS data on the per-TID queues without a host block ack session (iwlmld model), and no host ADDBA */
+	int			ic_mld_qos;
+	int			ic_no_host_addba;
 	CTimeout*		ic_rsn_timeout;
 	int			ic_tkip_micfail;
 	u_int64_t		ic_tkip_micfail_last_tsc;
@@ -782,6 +816,9 @@ u_int8_t ieee80211_plcp2rate(u_int8_t, enum ieee80211_phymode);
 u_int	ieee80211_mhz2ieee(u_int, u_int);
 u_int	ieee80211_chan2ieee(struct ieee80211com *,
 		const struct ieee80211_channel *);
+u_int	ieee80211_chan2number(struct ieee80211com *,
+		const struct ieee80211_channel *);
+u_int	ieee80211_ieee2chanidx(struct ieee80211com *, u_int, u_int);
 u_int	ieee80211_ieee2mhz(u_int, u_int);
 int	ieee80211_min_basic_rate(struct ieee80211com *);
 int	ieee80211_max_basic_rate(struct ieee80211com *);

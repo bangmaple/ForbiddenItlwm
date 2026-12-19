@@ -23,6 +23,7 @@ Result {name}(unsigned received, unsigned advertised, unsigned length) {{
     Controller controller{{}}; Controller *ic = &controller;
     Rx rx{{received}}; Rx *rxi = &rx;
     unsigned chan = received, bchan = received;
+    const bool rx6ghz = false;  // 6 GHz patch series: 2.4/5 GHz frames keep the element's channel
     bool isprobe = false;
     unsigned char element[24] = {{61, (unsigned char)length, (unsigned char)advertised}};
     const unsigned char *frm = element, *htop = nullptr;

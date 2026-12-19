@@ -207,7 +207,8 @@ ieee80211_channel_init(struct _ifnet *ifp)
                 ic->ic_modecaps |= 1<<IEEE80211_MODE_11N;
             if (IEEE80211_IS_CHAN_AC(c))
                 ic->ic_modecaps |= 1<<IEEE80211_MODE_11AC;
-            if (IEEE80211_IS_CHAN_N(c) && (ic->ic_flags & IEEE80211_F_HEON)) {
+            if ((IEEE80211_IS_CHAN_N(c) || IEEE80211_IS_CHAN_6GHZ(c)) &&
+                (ic->ic_flags & IEEE80211_F_HEON)) {
                 ic->ic_modecaps |= 1<<IEEE80211_MODE_11AX;
                 ic->ic_caps |= IEEE80211_C_HE;
             }
@@ -299,7 +300,11 @@ ieee80211_ifdetach(struct _ifnet *ifp)
 u_int
 ieee80211_mhz2ieee(u_int freq, u_int flags)
 {
-    if (flags & IEEE80211_CHAN_2GHZ) {    /* 2GHz band */
+    if (flags & IEEE80211_CHAN_6GHZ) {    /* 6GHz band */
+        if (freq == 5935)                 /* channel 2 */
+            return 2;
+        return (freq - 5950) / 5;
+    } else if (flags & IEEE80211_CHAN_2GHZ) {    /* 2GHz band */
         if (freq == 2484)
             return 14;
         if (freq < 2484)
@@ -315,6 +320,8 @@ ieee80211_mhz2ieee(u_int freq, u_int flags)
             return (freq - 2407) / 5;
         if (freq < 5000)
             return 15 + ((freq - 2512) / 20);
+        if (freq > 5950)                  /* 6GHz: above 5 GHz channel 181 (5905) */
+            return (freq - 5950) / 5;
         return (freq - 5000) / 5;
     }
 }
@@ -336,12 +343,59 @@ ieee80211_chan2ieee(struct ieee80211com *ic, const struct ieee80211_channel *c)
 }
 
 /*
+ * Convert channel to the IEEE channel number used on the air, by the
+ * firmware and by macOS. Differs from ieee80211_chan2ieee() (the index into
+ * ic_channels[]) only for 6 GHz channels.
+ */
+u_int
+ieee80211_chan2number(struct ieee80211com *ic, const struct ieee80211_channel *c)
+{
+    if (c == IEEE80211_CHAN_ANYC)
+        return IEEE80211_CHAN_ANY;
+    if (ic->ic_channels <= c && c <= &ic->ic_channels[IEEE80211_CHAN_MAX]) {
+        if (c->ic_flags & IEEE80211_CHAN_6GHZ)
+            return ieee80211_mhz2ieee(c->ic_freq, c->ic_flags);
+        return c - ic->ic_channels;
+    }
+    return ieee80211_chan2ieee(ic, c);
+}
+
+/*
+ * Map a channel number and a band (IEEE80211_CHAN_2GHZ/5GHZ/6GHZ, or 0 for
+ * "2.4/5 GHz, whichever the number says") to the index into ic_channels[].
+ * Returns 0 if the channel is not one the driver set up.
+ */
+u_int
+ieee80211_ieee2chanidx(struct ieee80211com *ic, u_int chan, u_int flags)
+{
+    u_int idx;
+
+    if (flags & IEEE80211_CHAN_6GHZ) {
+        if (!IEEE80211_6GHZ_VALID_CHAN(chan))
+            return 0;
+        idx = IEEE80211_6GHZ_CHAN2IDX(chan);
+    } else {
+        idx = chan;
+    }
+    if (idx == 0 || idx > IEEE80211_CHAN_MAX || ic->ic_channels[idx].ic_flags == 0)
+        return 0;
+    if (((ic->ic_channels[idx].ic_flags & IEEE80211_CHAN_6GHZ) != 0) !=
+        ((flags & IEEE80211_CHAN_6GHZ) != 0))
+        return 0;
+    return idx;
+}
+
+/*
  * Convert IEEE channel number to MHz frequency.
  */
 u_int
 ieee80211_ieee2mhz(u_int chan, u_int flags)
 {
-    if (flags & IEEE80211_CHAN_2GHZ) {    /* 2GHz band */
+    if (flags & IEEE80211_CHAN_6GHZ) {    /* 6GHz band */
+        if (chan == 2)
+            return 5935;
+        return 5950 + chan * 5;
+    } else if (flags & IEEE80211_CHAN_2GHZ) {    /* 2GHz band */
         if (chan == 14)
             return 2484;
         if (chan < 14)
@@ -1167,9 +1221,15 @@ ieee80211_setmode(struct ieee80211com *ic, enum ieee80211_phymode mode)
         IEEE80211_CHAN_A,    /* IEEE80211_MODE_11A */
         IEEE80211_CHAN_B,    /* IEEE80211_MODE_11B */
         IEEE80211_CHAN_PUREG,    /* IEEE80211_MODE_11G */
-        IEEE80211_CHAN_HT,    /* IEEE80211_MODE_11N */
-        IEEE80211_CHAN_VHT | IEEE80211_CHAN_HT,    /* IEEE80211_MODE_11AC */
-        IEEE80211_CHAN_VHT | IEEE80211_CHAN_HT,    /* IEEE80211_MODE_11AX */
+        /*
+         * 6 GHz channels carry neither HT nor VHT flags (HE only), but the
+         * active set built for 11n/11ac/11ax must keep them: the driver moves
+         * to 11ac/11ax as soon as it joins such an AP and still has to scan
+         * 6 GHz afterwards.
+         */
+        IEEE80211_CHAN_HT | IEEE80211_CHAN_6GHZ,    /* IEEE80211_MODE_11N */
+        IEEE80211_CHAN_VHT | IEEE80211_CHAN_HT | IEEE80211_CHAN_6GHZ,    /* IEEE80211_MODE_11AC */
+        IEEE80211_CHAN_VHT | IEEE80211_CHAN_HT | IEEE80211_CHAN_6GHZ,    /* IEEE80211_MODE_11AX */
     };
     const struct ieee80211_channel *c;
     u_int modeflags;
@@ -1352,7 +1412,7 @@ ieee80211_chan2mode(struct ieee80211com *ic,
     }
     
     /* Deduce a legacy mode based on the channel characteristics. */
-    if (IEEE80211_IS_CHAN_5GHZ(chan))
+    if (IEEE80211_IS_CHAN_5GHZ(chan) || IEEE80211_IS_CHAN_6GHZ(chan))
         return IEEE80211_MODE_11A;
     else if (chan->ic_flags & (IEEE80211_CHAN_OFDM|IEEE80211_CHAN_DYN))
         return IEEE80211_MODE_11G;

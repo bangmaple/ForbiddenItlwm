@@ -88,15 +88,23 @@ static inline int fls64(UInt64 x)
     return bitpos + 1;
 }
 
+/* strrchr() with C semantics (pointer to the last match, or NULL). The old
+ * version returned the position after the last match, which turned
+ * "iwlwifi-bz-b0-gf-a0-92.ucode" into PNVM "iwlwifi-bz-b0-gf-a0-.pnvm"
+ * (fix from AirportBZ). */
 static inline const char *reverse_strchr(const char *s, int c)
 {
-    char *find = NULL;
+    const char *found = NULL;
     const char *ss = s;
-    
-    while (*ss != '\0' && (find = strchr(ss, c))) {
-        ss = ++find;
+
+    while (*ss != '\0') {
+        const char *hit = strchr(ss, c);
+        if (hit == NULL)
+            break;
+        found = hit;
+        ss = hit + 1;
     }
-    return ss;
+    return found;
 }
 
 #ifndef strrchr

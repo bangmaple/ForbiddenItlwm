@@ -1,5 +1,5 @@
 /*
-* Copyright (C) 2020  钟先耀
+* Copyright (C) 2020  Zhong Xianyao
 *
 * This program is free software; you can redistribute it and/or modify
 * it under the terms of the GNU General Public License as published by
@@ -174,6 +174,7 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn applyMacAddress() override;
+    IOReturn abortStationScan() override;
 #endif
     
     static bool intrFilter(OSObject *object, IOFilterInterruptEventSource *src);
@@ -215,6 +216,7 @@ public:
     
     uint8_t    iwx_lookup_cmd_ver(struct iwx_softc *, uint8_t, uint8_t);
     uint8_t    iwx_lookup_notif_ver(struct iwx_softc *, uint8_t, uint8_t);
+    bool    iwx_has_new_station_api(struct iwx_softc *);
     uint32_t    iwx_lmac_id(struct iwx_softc *, ieee80211_channel *);
     int    iwx_store_cscheme(struct iwx_softc *, uint8_t *, size_t);
     int    iwx_alloc_fw_monitor_block(struct iwx_softc *, uint8_t, uint8_t);
@@ -283,8 +285,13 @@ public:
     int    iwx_apm_init(struct iwx_softc *);
     void    iwx_apm_stop(struct iwx_softc *);
     int    iwx_allow_mcast(struct iwx_softc *);
-    void    iwx_init_msix_hw(struct iwx_softc *);
-    void    iwx_conf_msix_hw(struct iwx_softc *, int);
+    int     iwx_init_msix_hw(struct iwx_softc *);
+    int     iwx_conf_msix_hw(struct iwx_softc *, int);
+    int     iwx_bz_config_msi(struct iwx_softc *, uint32_t *, uint32_t *);
+    int     iwx_bz_poll_msix_causes(struct iwx_softc *);
+    int     iwx_wait_alive_poll(struct iwx_softc *, int *, int, uint32_t);
+    int     iwx_gate_sleep(struct iwx_softc *, void *, uint32_t *, int);
+    void    iwx_bz_restore_boot_interrupts(struct iwx_softc *);
     int    iwx_start_hw(struct iwx_softc *);
     void    iwx_stop_device(struct iwx_softc *);
     void    iwx_nic_config(struct iwx_softc *);
@@ -339,6 +346,7 @@ public:
     int    iwx_is_valid_mac_addr(const uint8_t *);
     int    iwx_nvm_get(struct iwx_softc *);
     int    iwx_load_firmware(struct iwx_softc *);
+    void   iwx_record_boot_dma(struct iwx_softc *, const struct iwx_fw_sects *);
     void   iwx_set_ltr(struct iwx_softc *);
     int    iwx_start_fw(struct iwx_softc *);
     int    iwx_send_tx_ant_cfg(struct iwx_softc *, uint8_t);
@@ -347,7 +355,7 @@ public:
     int    iwx_send_dqa_cmd(struct iwx_softc *);
     int    iwx_run_init_mvm_ucode(struct iwx_softc *, int);
     int    iwx_config_ltr(struct iwx_softc *);
-    void    iwx_update_rx_desc(struct iwx_softc *, struct iwx_rx_ring *, int);
+    void    iwx_update_rx_desc(struct iwx_softc *, struct iwx_rx_ring *, int, int);
     int    iwx_rx_addbuf(struct iwx_softc *, int, int);
     int    iwx_rxmq_get_signal_strength(struct iwx_softc *, struct iwx_rx_mpdu_desc *);
     void    iwx_rx_rx_phy_cmd(struct iwx_softc *, struct iwx_rx_packet *,
@@ -384,6 +392,7 @@ public:
                                 uint8_t, uint32_t, uint32_t);
     int    iwx_phy_ctxt_cmd_v3(struct iwx_softc *, struct iwx_phy_ctxt *, uint8_t,
                                 uint8_t, uint32_t, uint32_t);
+    int    iwx_send_rlc_config(struct iwx_softc *, struct iwx_phy_ctxt *, uint32_t);
     int    iwx_phy_ctxt_cmd(struct iwx_softc *, struct iwx_phy_ctxt *, uint8_t,
             uint8_t, uint32_t, uint32_t);
     int    iwx_send_cmd(struct iwx_softc *, struct iwx_host_cmd *);
@@ -425,6 +434,8 @@ public:
     void    iwx_power_build_cmd(struct iwx_softc *, struct iwx_node *,
             struct iwx_mac_power_cmd *);
     int    iwx_power_mac_update_mode(struct iwx_softc *, struct iwx_node *);
+    bool   itlAuditPsmWanted(struct iwx_softc *);      // itlwm-audit-20261216
+    void   itlAuditPsmReconcile(struct iwx_softc *);
     int    iwx_power_update_device(struct iwx_softc *);
     int    iwx_enable_beacon_filter(struct iwx_softc *, struct iwx_node *);
     int    iwx_disable_beacon_filter(struct iwx_softc *);
@@ -443,7 +454,17 @@ public:
     void *iwx_get_scan_req_umac_data(struct iwx_softc *sc, struct iwx_scan_req_umac *req);
     int    iwx_umac_scan(struct iwx_softc *, int);
     int    iwx_umac_scan_v12(struct iwx_softc *, int);
-    int    iwx_umac_scan_v14(struct iwx_softc *, int);
+    int    iwx_umac_scan_v14_and_above(struct iwx_softc *, int, uint8_t);
+    int    iwx_mld_monitor_sta(struct iwx_softc *, int);
+    int    iwx_awdl_mld_link(struct iwx_softc *, unsigned, int, uint32_t, int, uint32_t);
+    int    iwx_awdl_mld_unlink(struct iwx_softc *, unsigned);
+    int    iwx_awdl_mac_send(struct iwx_softc *, const struct iwx_mac_ctx_cmd *);
+    int    iwx_awdl_binding_send(struct iwx_softc *, const struct iwx_binding_cmd *, uint32_t *);
+    int    iwx_awdl_sta_send(struct iwx_softc *, uint32_t, const struct iwx_add_sta_cmd *, uint32_t *);
+    int    iwx_awdl_sta_remove(struct iwx_softc *, uint32_t, const struct iwx_rm_sta_cmd *);
+    int    awdlMldFix4Repoint(struct iwx_softc *, unsigned, int, int);
+    int    iwx_mld_monitor_setup(struct iwx_softc *, struct iwx_node *);
+    int    iwx_mld_monitor_teardown(struct iwx_softc *);
     void    iwx_mcc_update(struct iwx_softc *, struct iwx_mcc_chub_notif *);
     uint8_t    iwx_ridx2rate(struct ieee80211_rateset *, int);
     int    iwx_rval2ridx(int);
@@ -460,6 +481,7 @@ public:
     void    iwx_del_task(struct iwx_softc *, struct taskq *, struct task *);
     int    iwx_scan(struct iwx_softc *);
     static int    iwx_bgscan(struct ieee80211com *);
+    static int    iwx_scan_abort_net80211(struct ieee80211com *);
     int    iwx_umac_scan_abort(struct iwx_softc *);
     int    iwx_scan_abort(struct iwx_softc *);
     int    iwx_rs_rval2idx(uint8_t);
@@ -475,6 +497,7 @@ public:
     void   awdlApplyMacAddress(struct iwx_softc *, const uint8_t *);
     int    awdlCoexListener(struct iwx_softc *, bool add);
     int    awdlCoexMacSend(struct iwx_softc *, uint32_t action);
+    int    awdlGo49SendTemplate(struct iwx_softc *, unsigned link, const uint8_t *addr, uint8_t channel);
     int    awdlCoexTxSetup(struct iwx_softc *);
     int    awdlCh6TxSetup(struct iwx_softc *);
     void   awdlCh6TxTeardown(struct iwx_softc *);
@@ -483,6 +506,27 @@ public:
     void   awdlCoexTxSend(struct iwx_softc *);
     void   awdlCoexCountryAnswer(struct iwx_softc *);
     void   awdlCoexRetarget(struct iwx_softc *);
+    bool   awdlFixDfsCheck(struct iwx_softc *);
+    void   awdlFixDfs2Tick(struct iwx_softc *);
+    void   awdlNekoTick(struct iwx_softc *);   // wifiperf5 0x800/0x1000
+    int    awdlFixDfs2SetLink(struct iwx_softc *, bool);
+    int    awdlFixDfs2Open(struct iwx_softc *, uint64_t);
+    void   awdlFixDfs2Close(struct iwx_softc *, bool);
+    int    awdlFixDfs2HoldBegin(struct iwx_softc *);
+    void   awdlFixDfs2HoldEnd(struct iwx_softc *, int);
+    void   awdlFixDfs2Disable(struct iwx_softc *, const char *, int);
+    // awdl13 -itlfixdfs2roc
+    int    awdlFixDfs2RocAux(struct iwx_softc *);
+    int    awdlFixDfs2RocSend(struct iwx_softc *, uint32_t durationTU);
+    void   awdlFixDfs2RocStop(struct iwx_softc *);
+    void   awdlFixDfs2RocDisable(struct iwx_softc *, const char *, int);
+    bool   awdlFixDfs2RocTx(struct iwx_softc *, mbuf_t, struct ieee80211_node *, bool builtMI, uint64_t tplUS);
+    int    awdlFixDfs2RocFlushAux(struct iwx_softc *, bool watchdog);
+    int    awdlRx153MacAdd(struct iwx_softc *, unsigned stationChan);
+    void   awdlRx153MacRemove(struct iwx_softc *, const char *why);
+    void   awdlRx153MacTick(struct iwx_softc *);
+    static void    awdlFixDfs2Timeout(void *);
+    static void    awdlFixDfs2Task(void *);
     void   awdlSchedSpTick(struct iwx_softc *);
     int    awdlSchedSpSend(struct iwx_softc *, uint32_t durationTU);
     int    awdlSchedSpCancel(struct iwx_softc *);
@@ -516,6 +560,25 @@ public:
     int    iwx_deauth(struct iwx_softc *);
     int    iwx_run(struct iwx_softc *);
     int    iwx_run_stop(struct iwx_softc *);
+    bool    iwx_use_mld_api(struct iwx_softc *);
+    bool    iwx_6ghz_usable(struct iwx_softc *);
+    uint8_t iwx_chan_band(const struct ieee80211_channel *);
+    void    iwx_mld_probe(struct iwx_softc *, uint32_t, int);
+    int    iwx_mld_mac_config_cmd(struct iwx_softc *, struct iwx_node *, uint32_t, int);
+    int    iwx_mld_link_config_cmd(struct iwx_softc *, struct iwx_node *, uint32_t,
+                                   uint32_t, int);
+    int    iwx_mld_sta_config_cmd(struct iwx_softc *, struct iwx_node *, int);
+    int    iwx_mld_run(struct iwx_softc *, struct iwx_node *);
+    int    iwx_mld_run_stop(struct iwx_softc *, struct iwx_node *);
+    int    iwx_mld_sec_key_cmd(struct iwx_softc *, struct ieee80211_node *,
+                               struct ieee80211_key *, uint32_t);
+    int    iwx_mld_sta_remove_cmd(struct iwx_softc *);
+    int    iwx_mld_disable_txq(struct iwx_softc *, int, int);
+    int    iwx_mld_rm_sta(struct iwx_softc *, struct iwx_node *);
+    int    iwx_mld_auth(struct iwx_softc *, struct iwx_node *);
+    int    iwx_mld_deauth(struct iwx_softc *, struct iwx_node *);
+    int    iwx_wait_txq_empty(struct iwx_softc *, int);
+    void   iwx_mld_send_leave(struct iwx_softc *, enum ieee80211_state);
     static struct ieee80211_node *iwx_node_alloc(struct ieee80211com *);
     static int    iwx_set_key(struct ieee80211com *, struct ieee80211_node *,
            struct ieee80211_key *);
@@ -550,7 +613,10 @@ public:
     static int    iwx_ioctl(struct _ifnet *, u_long, caddr_t);
     const char *iwx_desc_lookup(uint32_t);
     void    iwx_nic_error(struct iwx_softc *);
+    void    iwx_nic_lmac_error(struct iwx_softc *);
     void    iwx_nic_umac_error(struct iwx_softc *);
+    int     iwx_read_error_table(struct iwx_softc *, uint32_t, void *, size_t, bool);
+    void    iwx_bz_capture_error_tables(struct iwx_softc *);
     void    iwx_flip_address(uint8_t *);
     int    iwx_detect_duplicate(struct iwx_softc *, mbuf_t,
             struct iwx_rx_mpdu_desc *, struct ieee80211_rxinfo *);
@@ -564,8 +630,7 @@ public:
             struct iwx_rx_mpdu_desc *, int, int, uint32_t,
             struct ieee80211_rxinfo *, struct mbuf_list *);
     int    iwx_rx_pkt_valid(struct iwx_rx_packet *);
-    size_t iwx_rx_buf_used(struct iwx_softc *, const uint8_t *);
-    void    iwx_rx_pkt(struct iwx_softc *, struct iwx_rx_data *,
+    void    iwx_rx_pkt(struct iwx_softc *, struct iwx_rx_data *, int,
             struct mbuf_list *);
     void    iwx_notif_intr(struct iwx_softc *);
     static int    iwx_intr(OSObject *object, IOInterruptEventSource* sender, int count);

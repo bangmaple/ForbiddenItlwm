@@ -270,9 +270,17 @@ struct NativeChannelInfo {
     uint8_t reserved1[2];
     uint32_t firmwareChannelSpec[400];
     uint32_t channelBitmap[400];
-    uint8_t reserved2[0x2720 - 0x1910];
+    uint8_t reserved2[400];
+    /*
+     * Per Ersiter/Eric-AirportItlwm (WCL.hpp, 0x1aa0): IO80211 takes any
+     * channel above 14 for 5 GHz unless this byte is set, so a 6 GHz channel
+     * needs it to be advertised as 6 GHz.
+     */
+    uint8_t sixGHz[400];
+    uint8_t reserved3[0x2720 - 0x1c30];
 };
 static_assert(sizeof(NativeChannelInfo) == 0x2720, "CHANNELS_INFO native size");
+static_assert(offsetof(NativeChannelInfo, sixGHz) == 0x1aa0, "CHANNELS_INFO 6 GHz flag");
 static_assert(offsetof(NativeChannelInfo, country) == 8, "CHANNELS_INFO country");
 static_assert(offsetof(NativeChannelInfo, count) == 0xc, "CHANNELS_INFO count");
 static_assert(offsetof(NativeChannelInfo, channelSpec) == 0xe, "CHANNELS_INFO chanspec");
@@ -285,13 +293,27 @@ static_assert(offsetof(NativeChannelInfo, supports80MHz) == 0xafe, "CHANNELS_INF
 static_assert(offsetof(NativeChannelInfo, firmwareChannelSpec) == 0xc90, "CHANNELS_INFO firmware chanspec");
 static_assert(offsetof(NativeChannelInfo, channelBitmap) == 0x12d0, "CHANNELS_INFO bitmap");
 
-inline bool appendChannel(NativeChannelInfo &info, unsigned channel, bool fiveGHz,
+/*
+ * 20 MHz chanspec for a channel number and band. Band bits: 2.4 GHz 0x0000,
+ * 5 GHz 0xc000, 6 GHz 0x4000 (the value Ersiter/Eric-AirportItlwm uses and
+ * reports working with macOS 26), plus 0x1000 for 20 MHz.
+ */
+enum ChannelBandIndex : unsigned { kBand2GHz = 0, kBand5GHz = 1, kBand6GHz = 2 };
+inline uint16_t channelSpec20(unsigned channel, unsigned band) {
+    if (!channel || channel > 255)
+        return 0;
+    return uint16_t(channel | 0x1000 | (band == kBand5GHz ? 0xc000 : band == kBand6GHz ? 0x4000 : 0));
+}
+
+inline bool appendChannel(NativeChannelInfo &info, unsigned channel, unsigned band,
                           bool dfs, bool passive, bool supports40MHz, bool supports80MHz)
 {
     if (!channel || channel > 255 || info.count >= 400)
         return false;
+    const bool fiveGHz = band == kBand5GHz, sixGHz = band == kBand6GHz;
     unsigned index = info.count++;
-    uint16_t spec = uint16_t(channel | (fiveGHz ? 0xd000 : 0x1000));
+    uint16_t spec = channelSpec20(channel, band);
+    info.sixGHz[index] = sixGHz;
     info.channelSpec[index] = spec;
     info.firmwareChannelSpec[index] = spec;
     info.channel[index] = channel;
@@ -299,7 +321,7 @@ inline bool appendChannel(NativeChannelInfo &info, unsigned channel, bool fiveGH
     info.passive[index] = passive;
     info.supports40MHz[index] = supports40MHz;
     info.supports80MHz[index] = supports80MHz;
-    info.channelBitmap[index] = 3U | (fiveGHz ? 4U : 0U) |
+    info.channelBitmap[index] = 3U | (fiveGHz ? 4U : sixGHz ? 0x200U : 0U) |
         (dfs ? 8U : 0U) | (passive ? 32U : 0U);
     return true;
 }
@@ -575,8 +597,19 @@ inline bool decodeScan(const void *buffer, size_t length, ScanRequest &out) {
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t *entry = p + 0x58 + size_t(i) * 12;
         uint32_t channel = read32(entry + 4), flags = read32(entry + 8);
-        // Do not confuse 6 GHz channel numbers with overlapping 2.4 GHz ones.
-        if (!channel || channel > 196 || (flags & 0x2000))
+        /*
+         * The bitmap is indexed like the HAL's ic_channels[]: 2.4/5 GHz at
+         * their number, 6 GHz (APPLE80211_C_FLAG_6GHZ, 0x2000) at
+         * 181 + (N + 3) / 4, so 6 GHz numbers never alias 2.4 GHz ones.
+         */
+        if (flags & 0x2000) {
+            if (channel >= 1 && channel <= 233 && (channel - 1) % 4 == 0) {
+                const unsigned index = 181 + (channel + 3) / 4;
+                out.channels[index / 8] |= 1U << (index % 8);
+            }
+            continue;
+        }
+        if (!channel || channel > 196)
             continue;
         if (((flags & 0x8) && channel > 14) || ((flags & 0x10) && channel <= 14))
             continue;

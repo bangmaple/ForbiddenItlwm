@@ -54,6 +54,11 @@ static constexpr uint16_t kAwdlAmsduTxMaxMpdu = 3895;
 static uint8_t iwx_rs_fw_set_active_chains(uint8_t ant) { return ant; }
 static uint8_t iwx_fw_valid_tx_ant(iwx_softc *) { return 3; }
 static uint16_t iwx_rs_fw_get_config_flags(iwx_softc *) { return 0; }
+// -itlawdlfix5 (awdl stage 1+) reaches into this branch; off here, so the assertions below keep their meaning.
+static bool awdlMldFix5() { return false; }
+static bool iwx_use_mld_api(iwx_softc *) { return true; }
+static unsigned awdlFix5Tlc;
+static void awdlMldFixPublish() {}
 static void awdl_branch(iwx_softc *sc, iwx_tlc_config_cmd_v4 &cfg_cmd)
 ''' + branch + r'''
 static void fill_from_he160(iwx_tlc_config_cmd_v4 &cfg) {

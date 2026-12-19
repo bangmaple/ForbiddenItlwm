@@ -61,6 +61,9 @@ public:
     // Applies the station MAC address already set on the interface (ac_enaddr) without restarting the firmware,
     // as Apple's Broadcom driver does (#130). kIOReturnUnsupported: the caller restarts the firmware instead.
     virtual IOReturn applyMacAddress() { return kIOReturnUnsupported; }
+    // Sends the firmware's scan abort for the station's own unassociated pass and returns without waiting for
+    // its completion. kIOReturnNotPermitted: no such pass is running (roam/background or AWDL scans are left alone).
+    virtual IOReturn abortStationScan() { return kIOReturnUnsupported; }
 #endif
     
     virtual ItlDriverInfo *getDriverInfo() = 0;

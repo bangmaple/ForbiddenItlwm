@@ -47,6 +47,7 @@
  * IEEE 802.11 protocol support.
  */
 
+#include <He6Ghz.hpp>
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/mbuf.h>
@@ -710,7 +711,8 @@ ieee80211_vht_chandef_usable(struct ieee80211com *ic,
 
     for (freq = center - width / 2 + 10; freq < center + width / 2;
          freq += 20) {
-        chan = ieee80211_mhz2ieee(freq, c->ic_flags);
+        chan = ieee80211_ieee2chanidx(ic, ieee80211_mhz2ieee(freq, c->ic_flags),
+            c->ic_flags & IEEE80211_CHAN_6GHZ);
         if (chan == 0 || chan > IEEE80211_CHAN_MAX ||
             ic->ic_channels[chan].ic_freq != freq ||
             (ic->ic_channels[chan].ic_flags & perm) == 0)
@@ -742,7 +744,8 @@ ieee80211_ht40_chandef_usable(struct ieee80211com *ic,
     } else
         return 0;
 
-    chan = ieee80211_mhz2ieee(sec, c->ic_flags);
+    chan = ieee80211_ieee2chanidx(ic, ieee80211_mhz2ieee(sec, c->ic_flags),
+        c->ic_flags & IEEE80211_CHAN_6GHZ);
     if (chan == 0 || chan > IEEE80211_CHAN_MAX ||
         ic->ic_channels[chan].ic_flags == 0 ||
         ic->ic_channels[chan].ic_freq != sec)
@@ -941,8 +944,16 @@ ieee80211_he_supported(struct ieee80211com *ic, struct ieee80211_node *ni)
         (ni->ni_flags & (IEEE80211_NODE_HECAP | IEEE80211_NODE_HEOP)) !=
             (IEEE80211_NODE_HECAP | IEEE80211_NODE_HEOP))
         return 0;
-    if (ni->ni_he_oper_params & (IEEE80211_HE_OPERATION_TWT_REQUIRED |
-        IEEE80211_HE_OPERATION_6GHZ_OP_INFO))
+    if (ni->ni_he_oper_params & IEEE80211_HE_OPERATION_TWT_REQUIRED)
+        return 0;
+    /*
+     * 6 GHz Operation Information is understood only on a 6 GHz channel
+     * (ieee80211_he_6ghz_chandef()); elsewhere it stays a reason to skip HE.
+     * With ic_he_6ghz_only (-itlwm6g on MLD firmware) HE is for 6 GHz only.
+     */
+    if (!IEEE80211_IS_CHAN_6GHZ(ni->ni_chan) &&
+        ((ni->ni_he_oper_params & IEEE80211_HE_OPERATION_6GHZ_OP_INFO) ||
+         ic->ic_he_6ghz_only))
         return 0;
     uint16_t tx = ieee80211_he_mcs_intersection(
         le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_80),
@@ -967,14 +978,68 @@ ieee80211_he_supported(struct ieee80211com *ic, struct ieee80211_node *ni)
     return 1;
 }
 
+/* Whether every 20 MHz channel of [centre - width/2, centre + width/2] is a 6 GHz channel we set up. */
+static int
+ieee80211_he_6ghz_span_usable(struct ieee80211com *ic, u_int centre, u_int width)
+{
+    u_int freq;
+
+    if (centre < 5945 || width < 20)
+        return 0;
+    for (freq = centre - width / 2 + 10; freq < centre + width / 2; freq += 20) {
+        u_int idx = ieee80211_ieee2chanidx(ic,
+            ieee80211_mhz2ieee(freq, IEEE80211_CHAN_6GHZ), IEEE80211_CHAN_6GHZ);
+        if (idx == 0 || ic->ic_channels[idx].ic_freq != freq)
+            return 0;
+    }
+    return 1;
+}
+
+/*
+ * The BSS width on 6 GHz comes from the 6 GHz Operation Information of the
+ * HE Operation element (IEEE 802.11ax-2021 9.4.2.249, Linux
+ * ieee80211_chandef_he_6ghz_oper()): primary channel, width, CCFS0/1.
+ * Sets ni_chw and ic_center_freq1. Returns 0 when the element has no such
+ * information or names another primary channel, in which case HE is not
+ * used (the AP is then joined as a legacy 11a BSS at 20 MHz, which a 6 GHz
+ * AP normally refuses).
+ */
+int
+ieee80211_he_6ghz_chandef(struct ieee80211com *ic, struct ieee80211_node *ni)
+{
+    struct ieee80211_channel *c = ni->ni_chan;
+
+    if (!(ni->ni_flags & IEEE80211_NODE_HEOP) || !IEEE80211_IS_CHAN_6GHZ(c))
+        return 0;
+    const ItlHe6::Chandef def = ItlHe6::chandef(ieee80211_chan2number(ic, c), c->ic_freq,
+        ni->ni_he_oper_params, ni->ni_he_optional, sizeof(ni->ni_he_optional),
+        (ic->ic_he_cap_elem.phy_cap_info[0] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G) != 0,
+        [ic](unsigned centre, unsigned width) {
+            return ieee80211_he_6ghz_span_usable(ic, centre, width) != 0;
+        });
+    if (!def.ok)
+        return 0;
+    ni->ni_chw = def.width == 160 ? IEEE80211_CHAN_WIDTH_160 :
+        def.width == 80 ? IEEE80211_CHAN_WIDTH_80 :
+        def.width == 40 ? IEEE80211_CHAN_WIDTH_40 : IEEE80211_CHAN_WIDTH_20;
+    c->ic_center_freq1 = def.centre;
+    c->ic_center_freq2 = 0;
+    XYLog("HE 6 GHz: channel %u width %u centre %u\n", ieee80211_chan2number(ic, c), def.width, def.centre);
+    return 1;
+}
+
 void
 ieee80211_he_negotiate(struct ieee80211com *ic, struct ieee80211_node *ni)
 {
     ni->ni_flags &= ~IEEE80211_NODE_HE;
     ni->ni_he_txrate_kbps = 0;
     ni->ni_he_tx_nss = 0;
+    /* 6 GHz has no HT: HE stands alone there (IEEE 802.11ax-2021 26.17.2). */
+    const bool six = IEEE80211_IS_CHAN_6GHZ(ni->ni_chan);
     if (!ni->ni_he_requested || !ieee80211_he_supported(ic, ni) ||
-        !(ni->ni_flags & IEEE80211_NODE_HT) || !(ni->ni_flags & IEEE80211_NODE_QOS))
+        (!six && !(ni->ni_flags & IEEE80211_NODE_HT)) || !(ni->ni_flags & IEEE80211_NODE_QOS))
+        return;
+    if (six && !ieee80211_he_6ghz_chandef(ic, ni))
         return;
     uint16_t tx = ieee80211_he_mcs_intersection(le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_80),
         le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_80));
@@ -1165,6 +1230,35 @@ ieee80211_addba_request(struct ieee80211com *ic, struct ieee80211_node *ni,
 /*
  * Request the deletion of Block Ack with a peer and notify driver.
  */
+struct ieee80211_delba_rx_args { struct ieee80211com *ic; struct ieee80211_node *ni; uint8_t tid; };
+
+/* wifiperf5n: the recipient half of ieee80211_delba_request, run on the RX gate */
+static void
+ieee80211_delba_rx_teardown(void *arg)
+{
+	struct ieee80211_delba_rx_args *a = (struct ieee80211_delba_rx_args *)arg;
+	struct ieee80211_rx_ba *ba = &a->ni->ni_rx_ba[a->tid];
+	int i;
+
+	if (a->ic->ic_ampdu_rx_stop != NULL)
+		a->ic->ic_ampdu_rx_stop(a->ic, a->ni, a->tid);
+
+	ba->ba_state = IEEE80211_BA_INIT;
+	/* stop Block Ack inactivity timer */
+	timeout_del(&ba->ba_to);
+	timeout_del(&ba->ba_gap_to);
+	ba->ba_gapwait = 0;
+
+	if (ba->ba_buf != NULL) {
+		/* free all MSDUs stored in reordering buffer */
+		for (i = 0; i < IEEE80211_BA_MAX_WINSZ; i++)
+			mbuf_freem(ba->ba_buf[i].m);
+		/* free reordering buffer */
+		free(ba->ba_buf);
+		ba->ba_buf = NULL;
+	}
+}
+
 void
 ieee80211_delba_request(struct ieee80211com *ic, struct ieee80211_node *ni,
     u_int16_t reason, u_int8_t dir, u_int8_t tid)
@@ -1187,26 +1281,9 @@ ieee80211_delba_request(struct ieee80211com *ic, struct ieee80211_node *ni,
 		/* stop Block Ack inactivity timer */
 		timeout_del(&ba->ba_to);
 	} else {
-		/* MLME-DELBA.confirm(Recipient) */
-		struct ieee80211_rx_ba *ba = &ni->ni_rx_ba[tid];
-		int i;
-
-		if (ic->ic_ampdu_rx_stop != NULL)
-			ic->ic_ampdu_rx_stop(ic, ni, tid);
-
-		ba->ba_state = IEEE80211_BA_INIT;
-		/* stop Block Ack inactivity timer */
-		timeout_del(&ba->ba_to);
-		timeout_del(&ba->ba_gap_to);
-
-		if (ba->ba_buf != NULL) {
-			/* free all MSDUs stored in reordering buffer */
-			for (i = 0; i < IEEE80211_BA_MAX_WINSZ; i++)
-				mbuf_freem(ba->ba_buf[i].m);
-			/* free reordering buffer */
-			free(ba->ba_buf);
-			ba->ba_buf = NULL;
-		}
+		/* MLME-DELBA.confirm(Recipient), on the RX gate (wifiperf5n, see ieee80211_gated) */
+		struct ieee80211_delba_rx_args a = { ic, ni, tid };
+		ieee80211_gated(ieee80211_delba_rx_teardown, &a);
 	}
 }
 
