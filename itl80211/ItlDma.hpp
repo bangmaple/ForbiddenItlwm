@@ -32,8 +32,10 @@ public:
     static ItlDmaArena *create(IOPCIDevice *device, IOService *owner, uint8_t bits);
     bool allocate(uint32_t size, uint32_t alignment, ItlDmaBuffer &buffer);
     void deallocate(ItlDmaBuffer &buffer);
+    void retire(ItlDmaBuffer &buffer);
     void deferRecycling();
     void reclaim();
+    void publishStats();
     void destroy();
 
 private:
@@ -65,9 +67,16 @@ private:
     IOMapper *mapper;
     uint32_t usedPages;
     uint32_t highWaterPages;
+    uint32_t retiredPages;
     uint32_t failures;
+    uint32_t publishedUsedPages;
+    uint32_t publishedHighWaterPages;
+    uint32_t publishedRetiredPages;
+    uint32_t publishedFailures;
     bool opened;
     bool recyclingDeferred;
+    bool publishedDeferred;
+    bool statsPublished;
     bool enforce4GiBBoundary;   // BZ (0x7740/0x272B): no buffer may cross a 4 GiB line
 };
 

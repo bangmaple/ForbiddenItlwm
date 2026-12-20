@@ -7,7 +7,7 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-tests-") as directory:
-    for name in ("awdl_requested_configuration", "awdl_protocol", "awdl_frame_builder", "awdl_sync_prefix", "awdl_local_schedule", "awdl_probe_policy", "awdl_data_payload", "awdl_data_frame", "awdl_observation", "awdl_regulatory", "awdl_tx_burst", "awdl_peer_schedule", "awdl_peer_slots", "awdl_amsdu", "awdl_channel_mix", "awdl_airtime", "awdl_rx_dup", "awdl_sched_restart", "awdl_slot_diag", "awdl_frame_dump", "awdl_ba_tx_rules", "awdl_listener_width", "awdl_chain_rssi", "awdl_session_follow", "awdl_exec_plan", "awdl_peer_cache", "awdl_cache_stations", "awdl_election", "awdl_follow_windows", "awdl_follow_extras", "awdl_fixdfs2_roc", "awdl_rx_diag16", "awdl_pkt_diag17", "awdl_sui_bump18", "awdl_rx_pad19", "awdl_svc_multi19", "awdl_amsdu20", "awdl_mcast_rep21", "awdl_mdns_qu22", "awdl_infra_wd22", "awdl_narrow24", "awdl_promisc_gate31", "awdl_promisc_gate32", "awdl_infra_recover33", "awdl_activity34", "awdl_cfg37", "awdl_session38", "awdl_session39", "awdl_build_guard", "btleadv_hci", "btleadv_verify", "btleadv_advlog", "btleadv_kcsymbol", "btleadv_irk", "eapol_key_length", "ptk_derive", "wcl_transition", "wcl_sae", "wcl_scan_ssid", "wcl_hidden_ssid", "wcl_scan_diag", "wcl_6ghz", "he_6ghz", "infra_perf", "itl_nekorx", "qos_guard", "counted_copy", "scan_cursor", "infra_report", "native_scan"):
+    for name in ("awdl_requested_configuration", "awdl_protocol", "awdl_frame_builder", "awdl_sync_prefix", "awdl_local_schedule", "awdl_probe_policy", "awdl_data_payload", "awdl_data_frame", "awdl_observation", "awdl_regulatory", "awdl_tx_burst", "awdl_peer_schedule", "awdl_peer_slots", "awdl_amsdu", "awdl_channel_mix", "awdl_airtime", "awdl_rx_dup", "awdl_sched_restart", "awdl_slot_diag", "awdl_frame_dump", "awdl_ba_tx_rules", "awdl_listener_width", "awdl_chain_rssi", "awdl_session_follow", "awdl_exec_plan", "awdl_peer_cache", "awdl_cache_stations", "awdl_election", "awdl_follow_windows", "awdl_follow_extras", "awdl_fixdfs2_roc", "awdl_rx_diag16", "awdl_pkt_diag17", "awdl_sui_bump18", "awdl_rx_pad19", "awdl_svc_multi19", "awdl_amsdu20", "awdl_mcast_rep21", "awdl_mdns_qu22", "awdl_infra_wd22", "awdl_narrow24", "awdl_promisc_gate31", "awdl_promisc_gate32", "awdl_infra_recover33", "awdl_activity34", "awdl_cfg37", "awdl_session38", "awdl_session39", "awdl_build_guard", "btleadv_hci", "btleadv_verify", "btleadv_advlog", "btleadv_kcsymbol", "btleadv_irk", "eapol_key_length", "ptk_derive", "wcl_transition", "wcl_sae", "wcl_scan_ssid", "wcl_hidden_ssid", "wcl_scan_diag", "wcl_6ghz", "he_6ghz", "infra_perf", "itl_nekorx", "qos_guard", "counted_copy", "scan_cursor", "infra_report", "awdl_rtg_share", "awdl_timeline", "awdl_peer_rssi_log", "awdl_stall_timeline", "btleadv_swirk", "native_scan"):
         output = Path(directory) / name
         subprocess.run([
             "xcrun", "clang++", "-std=c++14",
@@ -46,7 +46,7 @@ subprocess.run(["python3", str(root / "tests/awdl_tlc_rates.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_scan_visibility.py")], check=True)
 # The pattern set for the bluetoothd installed here (PR #1); 26.7.1's set elsewhere.
 build = subprocess.check_output(["sw_vers", "-buildVersion"], text=True).strip()
-pattern_set = {"25G241": "2671", "25G332": "2672", "25G342": "2673"}.get(build, "2671")
+pattern_set = {"25G241": "2671", "25G332": "2672", "25G342": "2673", "25G429": "2674"}.get(build, "2671")
 subprocess.run(["python3", str(root / "tests/btleadv_patterns.py"), "--set", pattern_set], check=True)
 # The advertising set count after a Bluetooth off/on (one window for every Tahoe build).
 if build.startswith("25"):
@@ -113,3 +113,12 @@ subprocess.run(["python3", str(root / "tests/native_scan_driver.py")], check=Tru
 subprocess.run(["python3", str(root / "tests/native_scan_notifications.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_queue_generation.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_tvqm_teardown.py")], check=True)
+subprocess.run(["python3", str(root / "tests/dma_arena_recycling.py")], check=True)
+subprocess.run(["python3", str(root / "tests/awdl_rtg_decide.py")], check=True)
+subprocess.run(["python3", str(root / "tests/awdl_llw_teardown.py")], check=True)
+subprocess.run(["python3", str(root / "tests/awdl_umi_sync.py")], check=True)
+subprocess.run(["python3", str(root / "tests/btleadv_swirk_locking.py")], check=True)
+
+# The MLD firmware API (Meteor Lake): wire layouts, PNVM, and the AWDL translation against a model firmware.
+subprocess.run(["bash", str(root / "scripts/test_meteorlake.sh")], check=True)
+subprocess.run(["python3", str(root / "tests/awdl_mld_nonmld_isolation.py")], check=True)
