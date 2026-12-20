@@ -35555,6 +35555,7 @@ sc->sc_uc.uc_lmac_error_event_table[0] = le32toh(
             case IWX_BT_CONFIG:
             case IWX_MCC_UPDATE_CMD:
             case IWX_TIME_EVENT_CMD:
+            case IWX_BEACON_TEMPLATE_CMD:   // 0.7.5: the GO template ack (legacy 0x91); without it iwx_cmd_done never ran and the sync send always timed out
             case IWX_STATISTICS_CMD:
             case IWX_SCD_QUEUE_CFG: {
                 size_t pkt_len;
