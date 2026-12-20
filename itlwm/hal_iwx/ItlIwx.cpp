@@ -863,6 +863,11 @@ static bool itlFwCrashRec;
 //        iwl_mvm_power_set_pm: "clients are not stand alone: enable PM if DCM" (a P2P GO/client on another channel).
 //        Without it the station stays in CAM while the single-LMAC radio (no CDB on fw 92) serves the var-12 GO on
 //        ch6, so the AP keeps sending while we are away: 12-18 download 10-22 Mbps vs upload 101-112 Mbps (opt-in)
+//   0x10000 hybrid (with 0x800 and itlnekovar=12): var 12's GO is not standing. The boot starts as var 9 (listener
+//        shared on the station's channel, full throughput) and the GO on its own PHY at ch6 is only brought up while macOS
+//        uses awdl0 (a peer traffic registration, or a burst of frames handed to awdl0), held 60 s after the last use, then
+//        torn down again with the existing fixdfs own<->shared switch. A firmware fault or router trip puts the GO off for
+//        10 min (3rd time: for the boot). Registry: ITLHybrid.
 //   0x8000 wifiperf5v "awown": AW-start/AW-end events (41/43) to IO80211 whenever macOS has AWDL on and the listener
 //        is added, also while the AirDrop scheduler has no session handle (listener on the station's channel: var 9,
 //        or var 12 after a firmware fault reverted it to 9 for the boot). Then on our own clock with ourselves as
@@ -892,6 +897,7 @@ enum : uint32_t {
     kItlAuditPsmAwdl = 0x10, kItlAuditAspm = 0x20, kItlAuditSleepPg = 0x40, kItlAuditAmsduRx = 0x80,
     kItlAuditEthWin = 0x100, kItlAuditRoam = 0x200, kItlAuditDemandWin = 0x400, kItlAuditNekoRx = 0x800,
     kItlAuditNekoBssid = 0x1000, kItlAuditNekoRoc = 0x2000, kItlAuditPsmDcm = 0x4000, kItlAuditAwOwn = 0x8000,
+    kItlAuditHybrid = 0x10000,
     kItlAuditDefault = kItlAuditSleepGuard | kItlAuditPollFix | kItlAuditRxTrim,
 };
 static uint32_t itlAudit = kItlAuditDefault;
@@ -942,6 +948,14 @@ constexpr uint32_t kItlNekoGoMcastSta = 1;
 static uint32_t itlNekoGoStarts, itlNekoGoStartErr;
 static int itlNekoGoFilterGen = -1;   // wifiperf5i: the GO got AWDL's receive filter in this generation
 static const char *itlNekoGoWhy = "-";
+// itlaudit 0x10000 (hybrid): var 12's GO only while macOS uses awdl0.
+static bool itlHybrid;
+static volatile uint64_t itlHybridDemandUS, itlHybridWinUS;
+static volatile uint32_t itlHybridWinN;
+static uint32_t itlHybridUps, itlHybridDowns, itlHybridDemandSrc[2];
+static uint64_t itlHybridPubUS, itlHybridUpUS;
+static constexpr uint64_t kItlHybridHoldUS = 60000000ULL, kItlHybridCoolUS = 600000000ULL, kItlHybridWinUS = 10000000ULL;
+static constexpr uint32_t kItlHybridBurst = 6;   // frames to awdl0 in kItlHybridWinUS that count as use (background mDNS is sparser; unverified)
 static void itlNekoVarApply(uint32_t v);
 static uint32_t itlNekoAwdlGroup[2];
 static uint32_t itlNekoBaidRemoves, itlNekoBaidErrors, itlNekoBaidSkips;   // wifiperf5f: BAID before STA_REMOVE
@@ -1184,10 +1198,31 @@ static uint32_t itlCmdAbandoned, itlCmdReclaimed, itlCmdLateAcks;
 // Restarts that follow a fault, counted on every boot (not only with -itlfwcrashrec): the AirDrop scheduler's restart
 // limit uses it. Which sites are faults: ItlAWDL::isFaultRestartSite (AWDLSchedRestart.hpp).
 static uint32_t itlFwFaultRestarts;
+// umac-ab: debug.itl_schedsp_conf picks the conf_id of each follower SESSION_PROTECTION ADD (3 = P2P_GO_NEGOTIATION,
+// the default and the old behaviour; 2 = P2P_DEVICE_DISCOV). Per-conf counters go to ITLAWDLSchedSp.
+static uint32_t itlSchedSpConfWant = IWX_SESSION_PROTECT_CONF_P2P_GO_NEGOTIATION;
+static uint32_t itlSpAdds[4], itlSpStarts[4], itlSpCrashes[4];
+static bool itlSchedSpSysctlDone;
+static int itlSchedSpConfHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    int val = int(__atomic_load_n(&itlSchedSpConfWant, __ATOMIC_RELAXED));
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val != IWX_SESSION_PROTECT_CONF_P2P_DEVICE_DISCOV && val != IWX_SESSION_PROTECT_CONF_P2P_GO_NEGOTIATION)
+            return EINVAL;
+        __atomic_store_n(&itlSchedSpConfWant, uint32_t(val), __ATOMIC_RELAXED);
+    }
+    (void)arg1; (void)arg2;
+    return err;
+}
+SYSCTL_PROC(_debug, OID_AUTO, itl_schedsp_conf, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            itlSchedSpConfHandler, "I", "conf_id of AirDrop follower session protection: 2 or 3 (default 3)");
 static inline void itlFwNoteRestart(unsigned site)
 {
     if (ItlAWDL::isFaultRestartSite(site)) {
         ++itlFwFaultRestarts;
+        if (awdlSchedSpAwaitStart)   // umac-ab: a fault while a session ADD is unanswered (the 0x2010300b case)
+            ++itlSpCrashes[awdlSchedSpConf & 3];
         if (itlNekoVar == 12) {   // wifiperf5h: before the restart re-adds the listener (v5g did it a tick later)
             awdlFixDfsApple = false;   // wifiperf5i: truly shared afterwards (v5h left a LISTENER standing on 149)
             itlNekoVarApply(9);
@@ -1204,6 +1239,37 @@ static inline void itlFwNoteRestart(unsigned site)
         ++itlFwRestartSites[site];
     itlFwLastRestartSite = site;
     itlFwLastRestartUS = awdlUptimeUS();
+}
+// btcoex3d trace: a registry ring (ITLWakeTrace) of the state at enable(), disable(), power changes, firmware start,
+// each station transition and each command timeout, so one capture after a failed wake shows what differed.
+static char itlWakeRing[48][112];
+static uint32_t itlWakeSeq;
+static void itlWakeTrace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void itlWakeTrace(const char *fmt, ...)
+{
+    const uint32_t n = __atomic_fetch_add(&itlWakeSeq, 1, __ATOMIC_RELAXED);
+    char *e = itlWakeRing[n % 48];
+    const uint64_t ms = awdlUptimeUS() / 1000;
+    int k = snprintf(e, sizeof(itlWakeRing[0]), "#%u %llu.%03llu ", n, (unsigned long long)(ms / 1000),
+                     (unsigned long long)(ms % 1000));
+    if (k < 0 || k >= int(sizeof(itlWakeRing[0])))
+        return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(e + k, sizeof(itlWakeRing[0]) - k, fmt, ap);
+    va_end(ap);
+    static char text[48 * 113 + 8];
+    size_t used = 0;
+    const uint32_t cnt = n + 1 < 48 ? n + 1 : 48;
+    for (uint32_t i = 0; i < cnt; ++i) {
+        const uint32_t idx = (n + 1 < 48 ? i : (n + 1 + i)) % 48;
+        used += snprintf(text + used, sizeof(text) - used, "%s;", itlWakeRing[idx]);
+    }
+    IORegistryEntry::getRegistryRoot()->setProperty("ITLWakeTrace", text);
+}
+void itlWakeTraceNote(const char *tag)
+{
+    itlWakeTrace("%s sleeping %d halDown %d", tag, int(itlSystemSleeping), int(itlHalDown));
 }
 // -itlschedhandle, followers 6 and 7: the listener stays a LISTENER (its data path works) and a
 // second context, MAC 2, a P2P Device with its own address that never transmits, joins the listener's binding
@@ -2141,6 +2207,10 @@ releaseAll()
 void ItlIwx::free()
 {
     XYLog("%s\n", __FUNCTION__);
+    if (itlSchedSpSysctlDone) {   // umac-ab
+        itlSchedSpSysctlDone = false;
+        sysctl_unregister_oid(&sysctl__debug_itl_schedsp_conf);
+    }
     super::free();
 }
 
@@ -2167,6 +2237,7 @@ IOReturn ItlIwx::enable(IONetworkInterface *netif)
     }
     ifp->if_flags |= IFF_UP;
     com.sc_init_retried = 0;
+    itlWakeTrace("enable sleeping %d nekovar %u/%u audit 0x%x", int(itlSystemSleeping), itlNekoVar, itlNekoVarAsked, itlAuditBits());
     iwx_activate(&com, DVACT_RESUME);
     iwx_activate(&com, DVACT_WAKEUP);
     return kIOReturnSuccess;
@@ -2187,6 +2258,7 @@ IOReturn ItlIwx::disable(IONetworkInterface *netif)
         return kIOReturnSuccess;
     }
     ifp->if_flags &= ~IFF_UP;
+    itlWakeTrace("disable sleeping %d nekovar %u", int(itlSystemSleeping), itlNekoVar);
     iwx_activate(&com, DVACT_QUIESCE);
     return kIOReturnSuccess;
 }
@@ -11261,7 +11333,19 @@ static uint64_t awdlUptimeUS();
 // Called from the Skywalk transmit path and the AWDL ioctls: a plain 64-bit store, no lock.
 void itlAwdlNoteDemand(unsigned source)
 {
-    if (!(itlAuditBits() & kItlAuditDemandWin) || source > 1)
+    if (source > 1)
+        return;
+    if (itlHybrid) {   // itlaudit 0x10000: a peer registration, or a burst of frames, is real AWDL use
+        const uint64_t now = awdlUptimeUS();
+        if (now - itlHybridWinUS >= kItlHybridWinUS) {
+            itlHybridWinUS = now;
+            itlHybridWinN = 0;
+        }
+        ++itlHybridDemandSrc[source];
+        if (++itlHybridWinN >= kItlHybridBurst || source == 1)
+            itlHybridDemandUS = now;
+    }
+    if (!(itlAuditBits() & kItlAuditDemandWin))
         return;
     itlDemandLastUS = awdlUptimeUS();
     ++itlDemandCount[source];
@@ -11821,7 +11905,7 @@ static bool awdlCoexChannelEligible(struct ieee80211com *ic, struct ieee80211_ch
 
 // -itlawdlfixdfs: the channel-only part of awdlCoexChannelEligible's reason (bits 1, 2, 4, 8 and 16) for the
 // station's channel, without its side effects (no counters, snapshot or publish).
-static uint32_t awdlFixDfsChannelReason(struct ieee80211com *ic, struct ieee80211_channel *channel)
+static uint32_t awdlFixDfsChannelReasonRaw(struct ieee80211com *ic, struct ieee80211_channel *channel)
 {
     const unsigned number = channel && channel != IEEE80211_CHAN_ANYC ? ieee80211_chan2ieee(ic, channel) : 0;
     if (!number || number > 255)
@@ -11832,6 +11916,11 @@ static uint32_t awdlFixDfsChannelReason(struct ieee80211com *ic, struct ieee8021
         (!isset(ic->ic_chan_active, number) ? 16U : 0U) |
         ((awdlFixDfsApple && number != 6 && number != 44 && number != 149) ? 32U : 0U) |
         ((itlNekoGo && ItlNeko::goWantsOwn(number)) ? 32U : 0U);   // wifiperf5g: GO on 149 unless the station is there
+}
+static uint32_t awdlFixDfsChannelReason(struct ieee80211com *ic, struct ieee80211_channel *channel)
+{
+    // itlaudit 0x10000: shared (var 9) means shared on any channel; only the GO state asks for an own channel
+    return itlHybrid && !itlNekoGo ? 0U : awdlFixDfsChannelReasonRaw(ic, channel);
 }
 
 // -itlschedsynctx: the same window for the handle design. In testing,
@@ -19897,6 +19986,7 @@ iwx_send_cmd(struct iwx_softc *sc, struct iwx_host_cmd *hcmd)
                     }
                     if (itlFwCrashRec && werr == EWOULDBLOCK) {
                         ++itlFwCmdTimeouts;
+                        itlWakeTrace("cmd timeout 0x%x total %u", uint32_t(code), itlFwCmdTimeouts);
                         itlFwLastTimeoutCmd = uint32_t(code);
                         itlFwLastTimeoutUS = awdlUptimeUS();
                     }
@@ -27074,6 +27164,37 @@ static void itlNekoVarApply(uint32_t v)
     }
 }
 
+// itlaudit 0x10000: the hybrid controller. 9 (shared) <-> 12 (GO) on macOS's use of awdl0; the listener move itself is
+// awdlFixDfsCheck's (own channel when itlNekoGo, shared otherwise).
+static void itlHybridStep()
+{
+    if (!itlHybrid || (itlNekoVar != 9 && itlNekoVar != 12))   // other variants: a fault reverted it for the boot
+        return;
+    const uint64_t now = awdlUptimeUS();
+    const uint64_t d = itlHybridDemandUS;
+    const bool demand = d && now >= d && now - d < kItlHybridHoldUS;
+    const bool allowed = itlNekoGoOffs < 3 && itlNekoGuard.trips < ItlNeko::Guard::kMaxTrips &&
+        now >= itlNekoGuard.untilUS && (!itlNekoFaultUS || now - itlNekoFaultUS >= kItlHybridCoolUS);
+    if (itlNekoVar == 9 && demand && allowed) {
+        itlNekoVarApply(12);
+        itlNekoGoWhy = "hybrid demand";
+        itlHybridUpUS = now;
+        ++itlHybridUps;
+    } else if (itlNekoVar == 12 && !demand) {
+        itlNekoVarApply(9);
+        itlNekoGoWhy = "hybrid idle";
+        ++itlHybridDowns;
+    } else if (now - itlHybridPubUS < 30000000ULL) {
+        return;
+    }
+    itlHybridPubUS = now;
+    char t[200];
+    snprintf(t, sizeof(t), "hybrid on; var %u go %d; ups %u downs %u; demand: peer %u frames %u, last %lld s ago; go offs %u",
+             itlNekoVar, int(itlNekoGo), itlHybridUps, itlHybridDowns, itlHybridDemandSrc[1], itlHybridDemandSrc[0],
+             d ? (long long)((now - d) / 1000000ULL) : -1LL, itlNekoGoOffs);
+    IORegistryEntry::getRegistryRoot()->setProperty("ITLHybrid", t);
+}
+
 void ItlIwx::
 awdlNekoTick(struct iwx_softc *sc)
 {
@@ -27106,6 +27227,7 @@ awdlNekoTick(struct iwx_softc *sc)
         itlNekoVarFaultMark = itlFwFaultRestarts;
         }
     }
+    itlHybridStep();
     const int gen = sc->sc_generation;
     if (!iwx_use_mld_api(sc) || !awdlCoexAdded || awdlCoexGeneration != gen)
         return;
@@ -27617,7 +27739,7 @@ static void awdlSchedSpPublish()
     awdlSchedStatusPublish();
     const uint64_t total = awdlSchedSpFirstUS ? awdlUptimeUS() - awdlSchedSpFirstUS : 0;
     const uint64_t out = total > awdlSchedSpInUS ? total - awdlSchedSpInUS : 0;
-    char text[380];
+    char text[560];
     char pausedText[96] = "";
     if (awdlSchedPaused)
         snprintf(pausedText, sizeof(pausedText), " (paused: macOS wants %u, listener on %u; pauses %u)",
@@ -27638,6 +27760,12 @@ static void awdlSchedSpPublish()
              awdlSchedSpStarts, awdlSchedSpEnds, awdlSchedSpFails, (unsigned long long)(awdlSchedSpInUS / 1000),
              awdlSchedSpLisIn, awdlSchedSpStaIn, (unsigned long long)(out / 1000), awdlSchedSpLisOut,
              awdlSchedSpStaOut, awdlSchedLeaveCancels, awdlSchedLeaveCancelErr, awdlSchedTransitionSkips);
+    {   // umac-ab
+        const size_t n = strlen(text);
+        snprintf(text + n, sizeof(text) - n, "; conf-ab want %u: c2 adds %u starts %u crashes %u; c3 adds %u starts %u crashes %u",
+                 itlSchedSpConfWant, itlSpAdds[2], itlSpStarts[2], itlSpCrashes[2], itlSpAdds[3], itlSpStarts[3],
+                 itlSpCrashes[3]);
+    }
     IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedSp", text);
     {
         // start delay (send to start notification) and real length, host time, in µs; AWDL frames
@@ -28018,6 +28146,8 @@ awdlSchedSpSend(struct iwx_softc *sc, uint32_t durationTU)
     if (listenerMac == kAwdlSchedCh6MacId)
         ++awdlSchedCh6Sessions;
     awdlSchedSpMacId = listenerMac;
+    awdlSchedSpConf = __atomic_load_n(&itlSchedSpConfWant, __ATOMIC_RELAXED);   // umac-ab; REMOVE reuses it
+    ++itlSpAdds[awdlSchedSpConf & 3];
     {   // btcoex3c: what each session request names, kept for the crash that follows one (ITLSessProtLast)
         static uint32_t spSeq;
         char rec[200];
@@ -32789,6 +32919,8 @@ iwx_newstate_task(void *psc)
     int err = 0, s = splnet();
     
     XYLog("%s sc->sc_flags & IWX_FLAG_SHUTDOWN %s\n", __FUNCTION__, sc->sc_flags & IWX_FLAG_SHUTDOWN ? "true" : "false");
+    itlWakeTrace("newstate %d->%d arg %d flags 0x%x rssi %d ch %d", int(ostate), int(nstate), arg, (unsigned)sc->sc_flags,
+                 ic->ic_bss ? int(ic->ic_bss->ni_rssi) : 0, ic->ic_bss && ic->ic_bss->ni_chan ? int(ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan)) : 0);
     if (sc->sc_flags & IWX_FLAG_SHUTDOWN) {
         /* iwx_stop() is waiting for us. */
         //        refcnt_rele_wake(&sc->task_refs);
@@ -32983,6 +33115,7 @@ iwx_newstate_task(void *psc)
     }
     
 out:
+    itlWakeTrace("newstate %d->%d done err %d gen %s", int(ostate), int(nstate), err, generation == sc->sc_generation ? "same" : "CHANGED");
     if (generation == sc->sc_generation && (sc->sc_flags & IWX_FLAG_SHUTDOWN) == 0) {
         if (err)
             { itlFwNoteRestart(3); task_add(systq, &sc->init_task); }
@@ -34111,6 +34244,9 @@ iwx_init(struct _ifnet *ifp)
     ifq_clr_oactive(&ifp->if_snd);
     ifq_flush(&ifp->if_snd);
     ifp->if_flags |= IFF_RUNNING;
+    itlWakeTrace("init ok phycfg 0x%x txant 0x%x rxant 0x%x nvm tx/rx 0x%x/0x%x smps %d fwver %u", (unsigned)sc->sc_fw_phy_config,
+                 iwx_fw_valid_tx_ant(sc), iwx_fw_valid_rx_ant(sc), sc->sc_nvm.valid_tx_ant, sc->sc_nvm.valid_rx_ant,
+                 int(itlBtSmpsSent), 0u);
     
     if (ic->ic_opmode == IEEE80211_M_MONITOR) {
         // Before the channel map is refreshed below, so the reply reaches the active set.
@@ -35622,6 +35758,7 @@ sc->sc_uc.uc_lmac_error_event_table[0] = le32toh(
                         if (!awdlStartFirstOkUS)
                             awdlStartFirstOkUS = spNow;
                         ++awdlSchedSpStarts;
+                        ++itlSpStarts[awdlSchedSpConf & 3];
                         awdlSchedStartedGen = sc->sc_generation;
                         awdlSchedSpActive = true;
                         awdlSchedSpStartUS = spNow;
@@ -36144,6 +36281,7 @@ iwx_intr_msix(OSObject *object, IOInterruptEventSource* sender, int count)
 #endif
         
         XYLog("%s: fatal firmware error\n", DEVNAME(sc));
+        itlWakeTrace("FATAL firmware error state %d", int(sc->sc_ic.ic_state));
         if (awdlMacType31 && awdlMacType31 != IWX_FW_MAC_TYPE_LISTENER) {   // awdl44: crash-safe MAC type
             awdlMacType44Was = awdlMacType31;
             awdlMacType31 = 0;
@@ -38358,8 +38496,14 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
             if ((given || v) && (itlNekoSharedVar(v) || v == 12 ? awdlCoexTx && !awdlFixDfs2 :
                                  (v <= 3 || v >= 6) ? awdlFixDfs2Roc : awdlFixDfs2)) {
                 itlNekoVarApply(v);
+                if (v == 12 && (itlAuditBits() & kItlAuditHybrid)) {   // itlaudit 0x10000: shared until macOS uses awdl0
+                    itlHybrid = true;
+                    itlNekoVarApply(9);
+                    itlNekoGoWhy = "hybrid idle";
+                    IORegistryEntry::getRegistryRoot()->setProperty("ITLHybrid", "hybrid on; var 9 (shared) until awdl0 is used");
+                }
                 itlNekoVarFaultMark = itlFwFaultRestarts;
-                XYLog("%s: wifi-perf: nekovar %u\n", DEVNAME(sc), v);
+                XYLog("%s: wifi-perf: nekovar %u%s\n", DEVNAME(sc), v, itlHybrid ? " (hybrid)" : "");
                 awdlFixDfs2RocPublish();
                 awdlFixDfs2Publish();
             }
@@ -38474,6 +38618,10 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
             awdlSchedAwStart = awdlSchedHandle && itlResFlag("-itlawstart", kItlResWork);
             awdlSchedAwEnd = awdlSchedAwStart && itlResFlag("-itlawend", kItlResWork);
             awdlSchedSpConf = IWX_SESSION_PROTECT_CONF_P2P_GO_NEGOTIATION;
+            if (!itlSchedSpSysctlDone) {   // umac-ab
+                itlSchedSpSysctlDone = true;
+                sysctl_register_oid(&sysctl__debug_itl_schedsp_conf);
+            }
             awdlSchedSpDurationTU = ItlAWDL::kFollowDutyTU;
             timeout_set(&awdlSchedFollowTimer, awdlSchedFollowTimeout, sc);
             task_set(&awdlSchedFollowTaskEntry, awdlSchedFollowTask, sc, "awdlSchedFollowTask");

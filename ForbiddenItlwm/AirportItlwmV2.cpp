@@ -3339,6 +3339,7 @@ static void itlReportAWDLData(AirportItlwm *self)
 
 // itlwm-audit-20261216 (ItlIwx.cpp): itlaudit bits and the system-sleep marker.
 extern bool itlSystemSleeping;
+extern void itlWakeTraceNote(const char *tag);
 bool itlAuditSleepGuardOn();
 void itlAuditNoteGuardIdle();
 
@@ -5277,6 +5278,7 @@ void AirportItlwm::setPowerStateOff()
     XYLog("%s\n", __FUNCTION__);
     pmPowerState = kPowerStateOff;
     itlSystemSleeping = true;   // itlwm-audit: the stop that follows is a system-sleep stop
+    itlWakeTraceNote("setPowerStateOff");
 #ifdef AIRPORT_WCL
     if (lidWakeEnabled) {
         sleepRadioGeneration = __atomic_load_n(&radioOffGeneration, __ATOMIC_ACQUIRE);
@@ -5372,6 +5374,7 @@ void AirportItlwm::setPowerStateOn()
     XYLog("%s\n", __FUNCTION__);
     pmPowerState = kPowerStateOn;
     itlSystemSleeping = false;   // itlwm-audit
+    itlWakeTraceNote("setPowerStateOn");
 #ifdef AIRPORT_WCL
     if (lidWakeEnabled)
         restoreLidRadio();
