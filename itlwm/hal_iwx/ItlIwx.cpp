@@ -4017,7 +4017,11 @@ iwx_read_pnvm(struct iwx_softc *sc)
      * payload have independent coherent DMA allocations. Keep every region
      * alive until the device is stopped and DMA fenced.
      */
-    fragmented = sc->sc_mtl &&
+    /* Every BZ-and-later firmware that advertises FRAGMENTED_PNVM_IMG reads
+     * pnvm_base_addr as a table of DMA addresses, not as the PNVM bytes.
+     * sc_mtl is only the 7E40 device; the 7740 BZ-92 part needs it too.
+     */
+    fragmented = (sc->sc_mtl || sc->sc_device_family >= IWX_DEVICE_FAMILY_BZ) &&
         isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG);
     if (sc->sc_mtl && !fragmented) {
         err = EINVAL;
