@@ -26529,6 +26529,19 @@ iwx_mld_run(struct iwx_softc *sc, struct iwx_node *in)
     uint32_t step;
     int err;
 
+    {   // btcoex3c: the node a join is made with (ITLJoinDump), for the rejoin after a firmware restart
+        const struct ieee80211_node *jn = &in->in_ni;
+        char rec[200];
+        snprintf(rec, sizeof(rec), "gen %d up %llu ms: ch %d flags 0x%x HT %d VHT %d HE %d chw %d ta==bssid %d rssi %d; "
+                 "fw faults %u cmd timeouts %u",
+                 sc->sc_generation, (unsigned long long)(awdlUptimeUS() / 1000),
+                 jn->ni_chan ? ieee80211_chan2ieee(&sc->sc_ic, jn->ni_chan) : -1, jn->ni_flags,
+                 !!(jn->ni_flags & IEEE80211_NODE_HT), !!(jn->ni_flags & IEEE80211_NODE_VHT),
+                 !!(jn->ni_flags & IEEE80211_NODE_HE), int(jn->ni_chw),
+                 IEEE80211_ADDR_EQ(jn->ni_macaddr, jn->ni_bssid), int(jn->ni_rssi), itlFwFaultRestarts, itlFwCmdTimeouts);
+        IORegistryEntry::getRegistryRoot()->setProperty("ITLJoinDump", rec);
+    }
+
     if (in->in_ni.ni_chw == IEEE80211_CHAN_WIDTH_80P80)
         in->in_ni.ni_chw = IEEE80211_CHAN_WIDTH_20;
 
@@ -28005,6 +28018,18 @@ awdlSchedSpSend(struct iwx_softc *sc, uint32_t durationTU)
     if (listenerMac == kAwdlSchedCh6MacId)
         ++awdlSchedCh6Sessions;
     awdlSchedSpMacId = listenerMac;
+    {   // btcoex3c: what each session request names, kept for the crash that follows one (ITLSessProtLast)
+        static uint32_t spSeq;
+        char rec[200];
+        snprintf(rec, sizeof(rec), "#%u gen %d to mac/link %u conf %u dur %u TU; cmd ver %u; tracked link phy %d (gen %s); "
+                 "handle added %d; template timeouts %u last cmd 0x%x; fw faults %u",
+                 ++spSeq, gen, listenerMac, awdlSchedSpConf, durationTU,
+                 iwx_lookup_cmd_ver(sc, IWX_MAC_CONF_GROUP, IWX_SESSION_PROTECTION_CMD),
+                 listenerMac < IWX_AWDL_MLD_MACS ? awdlMldLinkPhy[listenerMac] : -2,
+                 awdlMldLinkGen == gen ? "ok" : "STALE", awdlSchedHandleAdded, itlFwCmdTimeouts,
+                 itlFwLastTimeoutCmd, itlFwFaultRestarts);
+        IORegistryEntry::getRegistryRoot()->setProperty("ITLSessProtLast", rec);
+    }
     struct iwx_session_prot_cmd cmd = {
         .id_and_color = htole32(IWX_FW_CMD_ID_AND_COLOR(listenerMac, 0)),
         .action = htole32(IWX_FW_CTXT_ACTION_ADD),
