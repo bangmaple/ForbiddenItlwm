@@ -1,4 +1,4 @@
-# ForbiddenItlwm + BTLEAdvFixup for the HP ProBook 4 G1i (branch `hp-probook-4-g1i`)
+# ForbiddenItlwm for the HP ProBook 4 G1i (branch `hp-probook-4-g1i`)
 
 This branch is the exact source of the Wi-Fi and Bluetooth LE kexts running on an
 HP ProBook 4 G1i (Intel Core Ultra "Arrow Lake", Intel AX211 Wi-Fi 6E + Bluetooth 8087:0033)
@@ -11,8 +11,10 @@ The wide-band HFP code is ported from mor3a/ForbiddenItlwmEnhanced (commit 88c6b
 
 ## Base
 
-Upstream `retropineaple/ForbiddenItlwm` commit `d11dfc9` ("Prepare 0.7.0-beta.4", ForbiddenItlwm 0.7.0-beta.4,
-BTLEAdvFixup 0.9.13). Upstream has moved on (0.8.0-alpha); this branch is not rebased onto it.
+Upstream `retropineaple/ForbiddenItlwm` commit `235714b` ("Prepare 0.8.0-alpha.1"), merged into this branch. Before that
+the branch sat on `d11dfc9` (0.7.0-beta.4) and carried BTLEAdvFixup 0.9.14d3/d4 (wide-band HFP); that code is still in the
+history before the merge commit but is not in the tree any more, because it conflicts with upstream 0.9.14's own software IRK
+resolver (BTLEAdvFixup in this tree is upstream's). ForbiddenItlwm here is version 0.7.x (our line) on top of the 0.8.0-alpha.1 sources.
 
 ## Commits on top of upstream
 
@@ -21,10 +23,30 @@ BTLEAdvFixup 0.9.13). Upstream has moved on (0.8.0-alpha); this branch is not re
 | AWDL/AirDrop and Wi-Fi perf (v5a..v5v) | AWDL listener/session fixes, variant 12 GO on 2.4 GHz with iwlmld-style bring-up, NekoRx handoff, Rx/A-MSDU/QoS fixes, roam bit 0x200, HE 6 GHz parsing, DMA constraint checks, Bz firmware images, host tests | AirDrop with an iPhone on cellular, Wi-Fi throughput on AX211 |
 | btcoex1 | Handles firmware BT_PROFILE_NOTIFICATION (Linux iwlmvm coex.c): SMPS on 2.4 GHz, host-rated frames on the non-shared antenna, 2.4 -> 5 GHz band steer | AirPods A2DP drop-outs while the station sat on 2.4 GHz |
 | btcoex2 | Join/roam candidates must transmit as their own BSSID (TA == BSSID) | A foreign 11a transmitter carrying the home BSSID in addr3 got the station a 54 Mbps join |
-| BTLEAdvFixup 0.9.14d3 | Opt-in `-btleadvhfpcodec` (wide-band HFP: mSBC 16 kHz / AAC-ELD 24 kHz for AirPods), opt-in `-btleadvswirk` (software IRK resolution); SCO re-framer bound to the SCO link | AirPods calls in wide-band audio on the Intel controller |
-| BTLEAdvFixup 0.9.14d4 | Read-only ioreg counters for the HFP path (staged, not installed) | Diagnostics only |
+| btcoex3, 3b, 3c | btcoex1/2 re-applied on 0.8.0-alpha.1; the fragmented PNVM table is used for every BZ firmware (not only Meteor Lake 7E40); diagnostics for session-protection requests and the join node | The merge made 7740 Wi-Fi fail to attach until 3b |
+| 0.7.1 hybrid | Variant 9 by default, variant 12 GO only while AWDL has demand (itlaudit 0x10000); `debug.itl_schedsp_conf`; ITLWakeTrace ring | Keeps Wi-Fi speed while AirDrop to a cellular iPhone still works |
+| 0.7.2 psm-idle | Opt-in (itlaudit 0x20000) MAC power save with the AWDL listener present, quieter coex tick and LQM posts | Idle battery drain |
+| 0.7.3 fatal-fast | Host commands of a dead firmware generation fail at once (ENXIO) | A fatal error held the restart back for 28 s |
+| 0.7.4, 0.7.5 | BEACON_TEMPLATE v13 `tim_size`; the response of command 0x91 is now acknowledged | Every GO start timed out (err 35) |
+| 0.7.6, 0.7.7 | GO multicast station: its queue is removed before the station and is admitted by `iwx_tvqm_enable_txq` (fw 92 is not the MLD API) | The GO ran without a multicast queue |
+| 0.7.8, 0.7.9 | Session protection cancelled before the GO teardown; the GO link deactivate carries the link type last sent to the firmware | UMAC fatal `0x20003215` on every hybrid downswitch |
 
-Without the new boot-args, BTLEAdvFixup behaves like the official 0.9.13.
+0.7.4 to 0.7.9 are fixes derived from firmware crash records and Linux iwlmld/iwlmvm behaviour; each commit message says what is proven and what is not.
+
+## Builds running on the machine
+
+| Kext | Version | Binary sha256 |
+|---|---|---|
+| ForbiddenItlwm.kext | 0.7.9 `gotype` | `1c152709a3a6dacfb5725b82b7d295ca09c1e2b9eb01ba34fe900cbc80a41fbc` |
+
+Earlier builds of this line (sha256 of the binary): 0.7.0 btcoex2 `12b7b3b2e968d8467c87ad468102bd0be9fbda36c5e803a831ecd2799e275602`,
+0.7.1 btcoex3b `de5c1b1cdb5490adac1ac492b8e0865945de4082b6d438be0cf67e296ab473fd`, 0.7.1 hybrid+umac `ca93fdc085970aa0c420d3a8caddad7bec775cd74d884b907051371e93007a4d`,
+0.7.2 `5f8e597bc833eee08fcc65f3b9bb95eb34cbb19095f3dcc5f4bf98ebce17e7ca`, 0.7.3 `77d54b798d7061230ec5d5d02357bc886195ee7400cdb1dffd2f5a5b02a62623`,
+0.7.4 `7d70c3465d2ebc3dee5be7772ddcdb555a0b966770b03683a214796983713c2c`, 0.7.5 `d53d56cce3009109582ab03ba838447673e7dc9c1fa926ddcffd0f76374eb091`,
+0.7.6 `014fc8c0cb707e5665fd0ff0091e8f9f25a56327c3c73afbf5914c7d32e9ab03`, 0.7.7 `77266c74e46b143869ebbbcbf5b8ea1a50048e5d9666034167263c1b167a8fe6`,
+0.7.8 `050e1b0875510efb14496e972ad7c2f839ad8d02012240d99278b1cdf27e5874`.
+BTLEAdvFixup 0.9.14d3 (`6d5c5f5e678fe5bbb6c0d1f2df7342edf7055907a2198ace9861b2a4b5f0169f`) and d4 (`d1d55460e089e2c876f4438655e130b0ae3317e42f872846a7b69346003caca0`)
+are built from commits `ca52f96` and `6dd07e2` (before the merge); the tree here builds upstream's BTLEAdvFixup.
 
 ## Builds running on the machine
 
@@ -49,10 +71,12 @@ Both builds are deterministic (same source, same sha256 on two clean builds).
 
 ```
 itlwm_cc=<your country> itlwm_he=1 -itlfwcrashrec -itlwmwpa3 -itlwclscan -itlcmdreclaim
-itlaudit=0xea87 itlnekovar=12 -itlawdlnocoexmulti itlfixdfs2rocucast=2 itlawdlrx153mac=1
+itlaudit=0x3ea8f itlnekovar=12 -itlawdlnocoexmulti itlfixdfs2rocucast=2 itlawdlrx153mac=1
 itlawdlsuibump=2000 itlawdlmcastrep=3 itlawdlfilter=5 itlawdlboost=160 itlawdlcfg=0x3e33dffffff
 -btleadv -btleadvhfpcodec -btleadvnodupfilter -btleadvlocalkeys -btleadvirklist
 ```
+
+`-btleadvhfpcodec` is read only by BTLEAdvFixup 0.9.14d3/d4 (commits `ca52f96`, `6dd07e2`); upstream's BTLEAdvFixup in this tree ignores it.
 
 `itlnekovar=12` (AirDrop to a cellular iPhone) costs about half of the Wi-Fi throughput on this card; it is a
 deliberate trade-off. Remove it for full speed.
