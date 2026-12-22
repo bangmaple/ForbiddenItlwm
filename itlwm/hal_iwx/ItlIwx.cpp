@@ -156,6 +156,7 @@ static void iwx_bz_record_pci_irq_mode(struct iwx_softc *sc, bool before_fw)
 #define IWX_MLD_QUEUE_OWNER_AWDL 4
 
 #include <AWDLFrameParser.hpp>
+#include <AWDLHybridPeer.hpp>
 #include <AWDLStallTimeline.hpp>
 #include <AWDLFrameBuilder.hpp>
 #include <WCLScanDiag.hpp>
@@ -958,6 +959,14 @@ static volatile uint32_t itlHybridUcastRxN;          // unicast AWDL data frames
 static volatile uint64_t itlHybridUcastFirstUS;      // when the first one arrived (0 = none yet)
 static uint32_t itlHybridUcastTraced, itlHybridChanTraced, itlHybridChanLast;
 static uint64_t itlHybridPubUS, itlHybridUpUS;
+// airdrop-hybrid-20261221 (sysctl debug.itl_hybrid_peer, 0 = off): peer-aware shared-first and the 5 GHz own-channel pick.
+static uint32_t itlHybridPeerMode;
+static ItlAWDL::SameChannelEvidence itlHybridSameEv;
+static ItlAWDL::ShareTrial itlHybridShare;
+static uint32_t itlHybridShareUcastBase, itlHybridShareTrials, itlHybridShareBlocks, itlHybridShareDowns;
+static unsigned itlHybridPickStation, itlHybridPickCh;   // the picker's cache: the station channel it was made for, and the result
+static bool itlHybridPickValid, itlHybridPickLogged;
+static char itlHybridPickWhy[200] = "-";
 static constexpr uint64_t kItlHybridHoldUS = 60000000ULL, kItlHybridCoolUS = 600000000ULL, kItlHybridWinUS = 10000000ULL;
 static constexpr uint32_t kItlHybridBurst = 6;   // frames to awdl0 in kItlHybridWinUS that count as use (background mDNS is sparser; unverified)
 static void itlNekoVarApply(uint32_t v);
@@ -1116,7 +1125,8 @@ static int itlPsmU32Handler(struct sysctl_oid *oidp, void *arg1, int arg2, struc
     int err = sysctl_handle_int(oidp, &val, 0, req);
     if (err == 0 && req->newptr != USER_ADDR_NULL) {
         const bool ok = arg2 == 0 ? (val >= 1 && val <= 300) : arg2 == 1 ? (val == 0 || (val >= 113 && val <= 1000))
-                                                                          : (val >= 0 && val <= 60);
+                      : arg2 == 3 ? (val >= 0 && val <= int(ItlAWDL::kHybridPeerMask))
+                                  : (val >= 0 && val <= 60);
         if (!ok)
             return EINVAL;
         __atomic_store_n(var, uint32_t(val), __ATOMIC_RELAXED);
@@ -1127,6 +1137,8 @@ SYSCTL_PROC(_debug, OID_AUTO, itl_psm_quiet_s, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
             itlPsmU32Handler, "I", "seconds without AWDL use before power save is allowed with the listener (1..300)");
 SYSCTL_PROC(_debug, OID_AUTO, itl_idle_tick_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &itlIdleTickMS, 1,
             itlPsmU32Handler, "I", "coex tick period while quiet, ms (0 = 113 as before, else 113..1000)");
+SYSCTL_PROC(_debug, OID_AUTO, itl_hybrid_peer, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &itlHybridPeerMode, 3,
+            itlPsmU32Handler, "I", "hybrid peer mode: 0 off (var 12 as before), 1 shared listener first for a peer on the station's channel, 2 quiet 5 GHz own channel, 3 both");
 SYSCTL_PROC(_debug, OID_AUTO, itl_lqm_int_s, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &itlLqmMinIntervalSec, 2,
             itlPsmU32Handler, "I", "link-quality post interval to WCL, s (0 = every update)");
 static void itlPsmSysctlRegister()
@@ -1137,6 +1149,7 @@ static void itlPsmSysctlRegister()
     sysctl_register_oid(&sysctl__debug_itl_psm_quiet_s);
     sysctl_register_oid(&sysctl__debug_itl_idle_tick_ms);
     sysctl_register_oid(&sysctl__debug_itl_lqm_int_s);
+    sysctl_register_oid(&sysctl__debug_itl_hybrid_peer);
 }
 static void itlPsmSysctlUnregister()
 {
@@ -1146,6 +1159,7 @@ static void itlPsmSysctlUnregister()
     sysctl_unregister_oid(&sysctl__debug_itl_psm_quiet_s);
     sysctl_unregister_oid(&sysctl__debug_itl_idle_tick_ms);
     sysctl_unregister_oid(&sysctl__debug_itl_lqm_int_s);
+    sysctl_unregister_oid(&sysctl__debug_itl_hybrid_peer);
 }
 static bool itlAuditSerialize(void *, void *, OSSerialize *serializer)
 {
@@ -16763,6 +16777,8 @@ iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
                     uint8_t seq[16];
                     if (awdlCoexPeerSequence(cf, coexLen, seq)) {
                         ++awdlPeerChanFrames;
+                        if (itlHybridPeerMode && ic->ic_state == IEEE80211_S_RUN && ic->ic_bss && ic->ic_bss->ni_chan)   // airdrop-hybrid: a device on the station's channel
+                            itlHybridSameEv.note(ItlAWDL::peerWifiChannel(seq), ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan), heardUS);
                         if (awdlPeerChanMix.note(cf + 10, uint8_t(awdlCoexPeerChannel(seq)), heardUS,
                                                  kAwdlPeerChanLifeUS))
                             awdlCoexPublish();
@@ -27364,7 +27380,35 @@ static void itlHybridStep()
     const bool demand = d && now >= d && now - d < kItlHybridHoldUS;
     const bool allowed = itlNekoGoOffs < 3 && itlNekoGuard.trips < ItlNeko::Guard::kMaxTrips &&
         now >= itlNekoGuard.untilUS && (!itlNekoFaultUS || now - itlNekoFaultUS >= kItlHybridCoolUS);
-    if (itlNekoVar == 9 && demand && allowed) {
+    // airdrop-hybrid-20261221 (debug.itl_hybrid_peer bit 0): with a device heard whose Wi-Fi channel is the station's,
+    // the shared listener (var 9, 80 MHz on the station's channel) gets the AirDrop first; no unicast data to us within
+    // 20 s and the GO comes up as before, shared-first off for 120 s. Cellular iPhones are never on the station's channel.
+    const bool shareOn = (itlHybridPeerMode & ItlAWDL::kHybridPeerShare) != 0;
+    const bool sameFresh = itlHybridSameEv.fresh(now, ItlAWDL::kSameChannelLifeUS);
+    bool shareFirst = false;
+    // Only on var 9, or on a GO that came up in the last 15 s and has seen no unicast data (the GO's up-switch can
+    // precede the first sync frame that names the peer's Wi-Fi channel).
+    if (demand && allowed && shareOn &&
+        (itlNekoVar == 9 || (!itlHybridUcastRxN && itlHybridUpUS && now - itlHybridUpUS < 15000000ULL))) {
+        const bool began = itlHybridShare.startUS != 0;
+        if (!began)
+            itlHybridShareUcastBase = itlHybridUcastRxN;
+        shareFirst = itlHybridShare.step(true, sameFresh, now, itlHybridUcastRxN - itlHybridShareUcastBase);
+        if (shareFirst && !began)
+            ++itlHybridShareTrials;
+        else if (!shareFirst && began && itlHybridShare.blockUntilUS > now)
+            ++itlHybridShareBlocks;   // the trial ended without unicast data
+    } else if (!demand || !shareOn) {
+        itlHybridShare.reset();
+    }
+    if (shareFirst) {
+        if (itlNekoVar == 12) {   // the GO came up for a peer on the station's channel: back to the shared listener
+            itlNekoVarApply(9);
+            itlNekoGoWhy = "hybrid same-channel peer";
+            ++itlHybridShareDowns;
+            itlWakeTrace("hybrid down: peer on the station's channel, shared first");
+        }
+    } else if (itlNekoVar == 9 && demand && allowed) {
         itlNekoVarApply(12);
         itlNekoGoWhy = "hybrid demand";
         itlHybridUpUS = now;
@@ -27386,6 +27430,14 @@ static void itlHybridStep()
              itlNekoVar, int(itlNekoGo), itlHybridUps, itlHybridDowns, itlHybridDemandSrc[1], itlHybridDemandSrc[0], itlHybridDemandSrc[2],
              d ? (long long)((now - d) / 1000000ULL) : -1LL, itlNekoGoOffs);
     IORegistryEntry::getRegistryRoot()->setProperty("ITLHybrid", t);
+    if (itlHybridPeerMode) {
+        char u[360];
+        snprintf(u, sizeof(u), "mode %u; same-channel peer %s (%lld s ago); share trials %u, no-data blocks %u, GO->shared %u; own pick: %s",
+                 itlHybridPeerMode, sameFresh ? "yes" : "no",
+                 itlHybridSameEv.lastUS ? (long long)((now - itlHybridSameEv.lastUS) / 1000000ULL) : -1LL,
+                 itlHybridShareTrials, itlHybridShareBlocks, itlHybridShareDowns, itlHybridPickWhy);
+        IORegistryEntry::getRegistryRoot()->setProperty("ITLHybridPeer", u);
+    }
 }
 
 void ItlIwx::
@@ -27540,6 +27592,55 @@ awdlCoexWidthFor(struct iwx_softc *sc, unsigned c, bool allow20, uint8_t *w, uin
     }
 }
 
+// airdrop-hybrid-20261221 (debug.itl_hybrid_peer bit 1): the GO's own channel on 5 GHz, the quietest of Apple's AWDL
+// channels (149, 44) that is usable here (active, no DFS, no no-IR), clear of the station's 80 MHz block (the
+// overlap is what asserts the firmware) and, when the device is known, named by it. The BSS counts come from the
+// scan tree. Picked when the GO first asks and again only when the station's channel changes (association or
+// roam), so a transfer never sees a re-pick. 0 = 6/20 as before.
+static int
+awdlHybridOwn5G(struct iwx_softc *sc)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    const unsigned station = ic->ic_state == IEEE80211_S_RUN && ic->ic_bss && ic->ic_bss->ni_chan ?
+        ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan) : 0U;
+    if (itlHybridPickValid && itlHybridPickStation == station)
+        return int(itlHybridPickCh);
+    uint8_t bss[256] = {};
+    for (struct ieee80211_node *ni = RB_MIN(ieee80211_tree, &ic->ic_tree); ni != NULL; ni = RB_NEXT(ieee80211_tree, &ic->ic_tree, ni)) {
+        const unsigned ch = ni->ni_chan ? ieee80211_chan2ieee(ic, ni->ni_chan) : 0U;
+        if (ch < sizeof(bss) && bss[ch] < 255)
+            ++bss[ch];
+    }
+    const bool peerFresh = awdlCoexPeer5G && awdlUptimeUS() - awdlCoexPeer5GUS < kAwdlCoexPeer5GLifeUS;
+    ItlAWDL::OwnCandidate cand[2];
+    char why[sizeof(itlHybridPickWhy)];
+    size_t n = 0;
+    n += size_t(snprintf(why, sizeof(why), "station %u;", station));
+    unsigned i = 0;
+    static const unsigned kOwn5G[2] = { 149U, 44U };
+    for (const unsigned c : kOwn5G) {
+        uint8_t w = 0, overlap = 0;
+        const bool width = awdlCoexWidthFor(sc, c, true, &w, &overlap);
+        const bool peerOk = !peerFresh || awdlCoexPeerVisits(awdlCoexPeerSeq, c);
+        cand[i] = { uint8_t(c), width && overlap == 0 && peerOk, bss[c] };
+        if (n < sizeof(why))
+            n += size_t(snprintf(why + n, sizeof(why) - n, " %u %s bss %u%s%s;", c, cand[i].ok ? "ok" : "no", unsigned(bss[c]),
+                                 overlap ? " overlap" : "", !peerOk ? " not-named" : ""));
+        ++i;
+    }
+    const unsigned pick = ItlAWDL::pickQuiet5G(cand, 2);
+    if (n < sizeof(why))
+        snprintf(why + n, sizeof(why) - n, " -> %u", pick ? pick : 6U);
+    strlcpy(itlHybridPickWhy, why, sizeof(itlHybridPickWhy));
+    itlHybridPickStation = station;
+    itlHybridPickCh = pick;
+    itlHybridPickValid = station != 0;   // no association yet: ask again
+    if (!itlHybridPickLogged || pick)
+        itlWakeTrace("hybrid own-channel pick: %s", why);
+    itlHybridPickLogged = true;
+    return int(pick);
+}
+
 static int
 awdlCoexPickOwn(struct iwx_softc *sc, uint8_t *width)
 {
@@ -27557,6 +27658,13 @@ awdlCoexPickOwn(struct iwx_softc *sc, uint8_t *width)
         awdlCoexPublish();
     }
     if (itlNekoGo) {   // wifiperf5g: fixed, so the retarget never moves (deactivates) the GO's link
+        if ((itlHybridPeerMode & ItlAWDL::kHybridPeerPick5G) && !itlNekoFaultUS && !itlNekoGoOffs) {
+            const int own5 = awdlHybridOwn5G(sc);
+            if (own5) {
+                *width = IWX_PHY_VHT_CHANNEL_MODE20;
+                return own5;
+            }
+        }
         *width = IWX_PHY_VHT_CHANNEL_MODE20;
         return usable(6) ? 6 : 0;   // wifiperf5i: 2.4 GHz channel 6 (Owly); a 5 GHz GO's activation asserted
     }
