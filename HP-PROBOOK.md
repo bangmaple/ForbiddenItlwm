@@ -30,6 +30,11 @@ resolver (BTLEAdvFixup in this tree is upstream's). ForbiddenItlwm here is versi
 | 0.7.4, 0.7.5 | BEACON_TEMPLATE v13 `tim_size`; the response of command 0x91 is now acknowledged | Every GO start timed out (err 35) |
 | 0.7.6, 0.7.7 | GO multicast station: its queue is removed before the station and is admitted by `iwx_tvqm_enable_txq` (fw 92 is not the MLD API) | The GO ran without a multicast queue |
 | 0.7.8, 0.7.9 | Session protection cancelled before the GO teardown; the GO link deactivate carries the link type last sent to the firmware | UMAC fatal `0x20003215` on every hybrid downswitch |
+| 0.7.10 ucast-demand | Unicast AWDL data to this Mac refreshes the hybrid hold timer; ITLWakeTrace lines for the GO window | The GO left while a peer was still connecting, so the first AirDrop failed |
+| 0.7.11 rxrates | `ITLAWDLRxRates` also filled on the GO data path (counter only; staged, not installed on its own) | AirDrop ran on channel 6, 20 MHz HT; needed the PHY rate histogram |
+| 0.7.12 hybridpeer | `debug.itl_hybrid_peer` (off by default): bit 0 shared-first for a peer on the station's channel, bit 1 a 5 GHz own channel for the GO | Same-network AirDrop stayed on the slow GO |
+| 0.7.13 hybridgap | A GO that is already up moves to the shared listener at a 1 s unicast gap; writing the sysctl re-judges at once | 0.7.12 only switched back within 15 s of the up-switch, so it never engaged |
+| 0.7.14 hybridgap | `debug.itl_hybrid_peer` is 1 at every boot | Makes the tested setting permanent |
 
 0.7.4 to 0.7.9 are fixes derived from firmware crash records and Linux iwlmld/iwlmvm behaviour; each commit message says what is proven and what is not.
 
@@ -37,24 +42,26 @@ resolver (BTLEAdvFixup in this tree is upstream's). ForbiddenItlwm here is versi
 
 | Kext | Version | Binary sha256 |
 |---|---|---|
-| ForbiddenItlwm.kext | 0.7.9 `gotype` | `1c152709a3a6dacfb5725b82b7d295ca09c1e2b9eb01ba34fe900cbc80a41fbc` |
+| ForbiddenItlwm.kext | 0.7.14 `hybridgap` (installed and loaded) | `cdfb468ee1232ebb9030743488970f9b05e91809fa23251de42e5a479503fb62` |
+
+Status of the AirDrop work (0.7.10 to 0.7.14):
+
+- 0.7.14: the only results are the owner's test (3 s detection, 5 s transfer to an iPhone on the same Wi-Fi, an iPhone on cellular equally fast). No trace or longer run is recorded.
+- 0.7.11 and 0.7.13 were staged; no hardware result is recorded for either.
+- Unverified: the 5 GHz own-channel pick (`debug.itl_hybrid_peer` bit 1, not set by default) and the 20 s no-data fallback after 0.7.13.
+- Known limit: the peer evidence is per channel, not per phone. Another device on the station's channel can delay a cellular iPhone by about 20 s.
+- `sysctl -w debug.itl_hybrid_peer=0` turns shared-first off until the next boot.
 
 Earlier builds of this line (sha256 of the binary): 0.7.0 btcoex2 `12b7b3b2e968d8467c87ad468102bd0be9fbda36c5e803a831ecd2799e275602`,
 0.7.1 btcoex3b `de5c1b1cdb5490adac1ac492b8e0865945de4082b6d438be0cf67e296ab473fd`, 0.7.1 hybrid+umac `ca93fdc085970aa0c420d3a8caddad7bec775cd74d884b907051371e93007a4d`,
 0.7.2 `5f8e597bc833eee08fcc65f3b9bb95eb34cbb19095f3dcc5f4bf98ebce17e7ca`, 0.7.3 `77d54b798d7061230ec5d5d02357bc886195ee7400cdb1dffd2f5a5b02a62623`,
 0.7.4 `7d70c3465d2ebc3dee5be7772ddcdb555a0b966770b03683a214796983713c2c`, 0.7.5 `d53d56cce3009109582ab03ba838447673e7dc9c1fa926ddcffd0f76374eb091`,
 0.7.6 `014fc8c0cb707e5665fd0ff0091e8f9f25a56327c3c73afbf5914c7d32e9ab03`, 0.7.7 `77266c74e46b143869ebbbcbf5b8ea1a50048e5d9666034167263c1b167a8fe6`,
-0.7.8 `050e1b0875510efb14496e972ad7c2f839ad8d02012240d99278b1cdf27e5874`.
+0.7.8 `050e1b0875510efb14496e972ad7c2f839ad8d02012240d99278b1cdf27e5874`, 0.7.9 `1c152709a3a6dacfb5725b82b7d295ca09c1e2b9eb01ba34fe900cbc80a41fbc`,
+0.7.10 `ee8542ea00e14580de256189186769893d07bf8cf239ff6f2a0b24826e836b22`, 0.7.11 `e16356bf1c5277a3c8d45b149ee95b0a01b8bbf15dfd6c4f69ff5c09cdc515ce`,
+0.7.12 `bbfef3fcd2e21c2df4c8014bfb3691a4b20e1b8237501afe50941fc71565a704`, 0.7.13 `be960957cc90f35f4ea8131180601ef92cb16b103903db2eb6322ccac2dc0aed`.
 BTLEAdvFixup 0.9.14d3 (`6d5c5f5e678fe5bbb6c0d1f2df7342edf7055907a2198ace9861b2a4b5f0169f`) and d4 (`d1d55460e089e2c876f4438655e130b0ae3317e42f872846a7b69346003caca0`)
 are built from commits `ca52f96` and `6dd07e2` (before the merge); the tree here builds upstream's BTLEAdvFixup.
-
-## Builds running on the machine
-
-| Kext | Version | Binary sha256 |
-|---|---|---|
-| ForbiddenItlwm.kext | 0.7.0 `btcoex2` | `12b7b3b2e968d8467c87ad468102bd0be9fbda36c5e803a831ecd2799e275602` |
-| BTLEAdvFixup.kext | 0.9.14d3 (installed) | `6d5c5f5e678fe5bbb6c0d1f2df7342edf7055907a2198ace9861b2a4b5f0169f` |
-| BTLEAdvFixup.kext | 0.9.14d4 (staged) | `d1d55460e089e2c876f4438655e130b0ae3317e42f872846a7b69346003caca0` |
 
 ## Build
 
