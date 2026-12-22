@@ -1,4 +1,4 @@
-// airdrop-hybrid-20261221: peer-aware hybrid (var 9 <-> var 12) and the 5 GHz own-channel picker, as pure functions
+// airdrop-hybrid-20261222 (0.7.13): peer-aware hybrid (var 9 <-> var 12) and the 5 GHz own-channel picker, as pure functions
 // so the host tests can run them (tests/awdl_hybrid_peer.cpp). No firmware or radio here.
 #pragma once
 #include <stdint.h>
@@ -31,6 +31,10 @@ struct SameChannelEvidence {
 constexpr uint64_t kSameChannelLifeUS = 10000000ULL;   // evidence counts for 10 s
 constexpr uint64_t kShareTrialUS = 20000000ULL;        // the shared listener gets 20 s to see unicast data
 constexpr uint64_t kShareBlockUS = 120000000ULL;       // then shared-first is off for 120 s (the GO runs as before)
+// An up GO may go back to the shared listener at a safe point: no unicast data to us for this long. AWDL syncs every 110 TU
+// (about 113 ms) and the 16-slot sequence is 16 x 16 TU (about 262 ms); a peer that is sending has data in every awake window, so
+// 1 s is at least 8 sync periods and 3 full sequences without a single data frame. Mid-transfer the rate was never below 34/s.
+constexpr uint64_t kShareGapUS = 1000000ULL;
 
 // Shared-first trial: asked on each controller tick while macOS has demand. true = stay on / go to the shared
 // listener (var 9); false = bring the GO up (var 12) as before. ucastSinceStart = unicast data frames to us since
@@ -38,9 +42,16 @@ constexpr uint64_t kShareBlockUS = 120000000ULL;       // then shared-first is o
 struct ShareTrial {
     uint64_t startUS = 0, blockUntilUS = 0;
     void reset() { startUS = 0; }
+    void clear() { startUS = 0; blockUntilUS = 0; }   // the switch was written: any old block is stale
     bool step(bool enabled, bool sameChannelFresh, uint64_t now, uint32_t ucastSinceStart)
     {
-        if (!enabled || !sameChannelFresh || now < blockUntilUS) {
+        if (!enabled || now < blockUntilUS) {
+            startUS = 0;
+            return false;
+        }
+        if (startUS && ucastSinceStart)   // data flows on the shared listener: keep it while macOS has demand
+            return true;
+        if (!sameChannelFresh) {
             startUS = 0;
             return false;
         }
@@ -55,6 +66,13 @@ struct ShareTrial {
         return false;
     }
 };
+
+// Is an up GO (var 12) at a safe point to go back to shared? lastUcastUS = the last unicast data frame to us since the GO came up
+// (0 = none yet: no transfer in flight). True when none yet, or none for kShareGapUS: a transfer in flight is never cut mid-burst.
+inline bool goIdleGap(uint64_t now, uint64_t lastUcastUS)
+{
+    return !lastUcastUS || (now >= lastUcastUS && now - lastUcastUS >= kShareGapUS);
+}
 
 // The own-channel picker. Candidates are Apple's 5 GHz AWDL channels (149, 44), in that order; ok = usable here
 // (active, not DFS, not no-IR), clear of the station's 80 MHz block, and named by the peer when it is known.

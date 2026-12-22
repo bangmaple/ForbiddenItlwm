@@ -957,6 +957,7 @@ static uint32_t itlHybridUps, itlHybridDowns, itlHybridDemandSrc[3];   // peer r
 // airdrop-20261221: trace state, written without locks from the RX path and read by the tick (itlHybridTraceTick).
 static volatile uint32_t itlHybridUcastRxN;          // unicast AWDL data frames to us since the last up-switch
 static volatile uint64_t itlHybridUcastFirstUS;      // when the first one arrived (0 = none yet)
+static volatile uint64_t itlHybridUcastLastUS;       // airdrop-hybrid-20261222: when the latest one arrived (0 = none since the up-switch)
 static uint32_t itlHybridUcastTraced, itlHybridChanTraced, itlHybridChanLast;
 static uint64_t itlHybridPubUS, itlHybridUpUS;
 // airdrop-hybrid-20261221 (sysctl debug.itl_hybrid_peer, 0 = off): peer-aware shared-first and the 5 GHz own-channel pick.
@@ -1130,6 +1131,10 @@ static int itlPsmU32Handler(struct sysctl_oid *oidp, void *arg1, int arg2, struc
         if (!ok)
             return EINVAL;
         __atomic_store_n(var, uint32_t(val), __ATOMIC_RELAXED);
+        if (arg2 == 3) {   // airdrop-hybrid-20261222: a new mode is judged afresh by the next controller tick (a GO that is already up too)
+            itlHybridShare.clear();
+            itlHybridPubUS = 0;
+        }
     }
     return err;
 }
@@ -11455,6 +11460,7 @@ void itlAwdlNoteDemand(unsigned source)
             ++itlHybridDemandSrc[2];
             if (!itlHybridUcastRxN++)
                 itlHybridUcastFirstUS = now;
+            itlHybridUcastLastUS = now;
             itlHybridDemandUS = now;
         }
         return;
@@ -27386,10 +27392,11 @@ static void itlHybridStep()
     const bool shareOn = (itlHybridPeerMode & ItlAWDL::kHybridPeerShare) != 0;
     const bool sameFresh = itlHybridSameEv.fresh(now, ItlAWDL::kSameChannelLifeUS);
     bool shareFirst = false;
-    // Only on var 9, or on a GO that came up in the last 15 s and has seen no unicast data (the GO's up-switch can
-    // precede the first sync frame that names the peer's Wi-Fi channel).
-    if (demand && allowed && shareOn &&
-        (itlNekoVar == 9 || (!itlHybridUcastRxN && itlHybridUpUS && now - itlHybridUpUS < 15000000ULL))) {
+    // On var 9, or on a GO that is up at a safe point (airdrop-hybrid-20261222): no unicast data to us since it came up, or none
+    // for kShareGapUS. A GO that came up at boot-time demand, or before the switch was set or the peer's channel was heard (the
+    // up-switch can precede the first sync frame that names it), is not stuck there, and a transfer in flight is never cut.
+    const bool goSafe = itlNekoVar == 12 && ItlAWDL::goIdleGap(now, itlHybridUcastLastUS);
+    if (demand && allowed && shareOn && (itlNekoVar == 9 || goSafe)) {
         const bool began = itlHybridShare.startUS != 0;
         if (!began)
             itlHybridShareUcastBase = itlHybridUcastRxN;
@@ -27406,13 +27413,14 @@ static void itlHybridStep()
             itlNekoVarApply(9);
             itlNekoGoWhy = "hybrid same-channel peer";
             ++itlHybridShareDowns;
-            itlWakeTrace("hybrid down: peer on the station's channel, shared first");
+            itlWakeTrace("hybrid down: peer on the station's channel, shared first (ucast rx %u, last %lld ms ago)", itlHybridUcastRxN,
+                         itlHybridUcastLastUS ? (long long)((now - itlHybridUcastLastUS) / 1000ULL) : -1LL);
         }
     } else if (itlNekoVar == 9 && demand && allowed) {
         itlNekoVarApply(12);
         itlNekoGoWhy = "hybrid demand";
         itlHybridUpUS = now;
-        itlHybridUcastRxN = 0; itlHybridUcastFirstUS = 0; itlHybridUcastTraced = 0; itlHybridChanTraced = 0;
+        itlHybridUcastRxN = 0; itlHybridUcastFirstUS = 0; itlHybridUcastLastUS = 0; itlHybridUcastTraced = 0; itlHybridChanTraced = 0;
         itlHybridChanLast = awdlCoexChannel;
         ++itlHybridUps;
         itlWakeTrace("hybrid up demand: peer %u frames %u ucast %u", itlHybridDemandSrc[1], itlHybridDemandSrc[0], itlHybridDemandSrc[2]);
@@ -27432,10 +27440,11 @@ static void itlHybridStep()
     IORegistryEntry::getRegistryRoot()->setProperty("ITLHybrid", t);
     if (itlHybridPeerMode) {
         char u[360];
-        snprintf(u, sizeof(u), "mode %u; same-channel peer %s (%lld s ago); share trials %u, no-data blocks %u, GO->shared %u; own pick: %s",
+        snprintf(u, sizeof(u), "mode %u; same-channel peer %s (%lld s ago); share trials %u, no-data blocks %u, GO->shared %u; ucast last %lld ms ago; own pick: %s",
                  itlHybridPeerMode, sameFresh ? "yes" : "no",
                  itlHybridSameEv.lastUS ? (long long)((now - itlHybridSameEv.lastUS) / 1000000ULL) : -1LL,
-                 itlHybridShareTrials, itlHybridShareBlocks, itlHybridShareDowns, itlHybridPickWhy);
+                 itlHybridShareTrials, itlHybridShareBlocks, itlHybridShareDowns,
+                 itlHybridUcastLastUS ? (long long)((now - itlHybridUcastLastUS) / 1000ULL) : -1LL, itlHybridPickWhy);
         IORegistryEntry::getRegistryRoot()->setProperty("ITLHybridPeer", u);
     }
 }
