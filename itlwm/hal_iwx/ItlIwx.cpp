@@ -961,7 +961,8 @@ static volatile uint64_t itlHybridUcastLastUS;       // airdrop-hybrid-20261222:
 static uint32_t itlHybridUcastTraced, itlHybridChanTraced, itlHybridChanLast;
 static uint64_t itlHybridPubUS, itlHybridUpUS;
 // airdrop-hybrid-20261221 (sysctl debug.itl_hybrid_peer, 0 = off): peer-aware shared-first and the 5 GHz own-channel pick.
-static uint32_t itlHybridPeerMode;
+// airdrop-hybrid-20261222b: default 1 (shared-first) at every boot; user-verified 3 s detection, 5 s transfer, cellular fallback intact.
+static uint32_t itlHybridPeerMode = 1;
 static ItlAWDL::SameChannelEvidence itlHybridSameEv;
 static ItlAWDL::ShareTrial itlHybridShare;
 static uint32_t itlHybridShareUcastBase, itlHybridShareTrials, itlHybridShareBlocks, itlHybridShareDowns;
