@@ -111,6 +111,7 @@
 #include <IOKit/network/IOMbufMemoryCursor.h>
 #include <IOKit/IODMACommand.h>
 #include <HAL/ItlTx.hpp>
+#include <ItlRxTiming.hpp>
 #include "iwx_pnvm.h"
 
 #define IWL_CFG_ANY (~0)
@@ -792,6 +793,8 @@ struct iwx_softc {
 	uint32_t sc_gate_stalls;	/* ItlwmGateStalls: gate sleeps of 1 s or more */
 	uint32_t sc_init_retries;	/* ItlwmInitRetries: timed-out start-ups retried */
 	uint8_t sc_init_retried;	/* this power-on was already retried */
+	bool sc_hw_err_final;		/* overheated: do not restart until the next iwx_init */
+	ItlRx::RestartBudget sc_hw_err_budget;	/* restarts after a hardware-error stop */
 	uint32_t sc_tx_err;
 	uint32_t sc_last_state;
 	uint64_t sc_scan_start_ns;

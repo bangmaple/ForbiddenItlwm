@@ -293,6 +293,7 @@ ieee80211_inputm(struct _ifnet *ifp, mbuf_t m, struct ieee80211_node *ni,
     u_int16_t *orxseq, nrxseq, qos;
     u_int8_t dir, type, subtype, tid;
     int hdrlen, hasqos;
+    bool fromNode = true;
     
     _KASSERT(ni != NULL);
     
@@ -418,8 +419,15 @@ ieee80211_inputm(struct _ifnet *ifp, mbuf_t m, struct ieee80211_node *ni,
             goto err;
     }
     
+    // In station mode every sender's frames arrive with the AP's node, so another AP's beacon changed the AP's RSSI
+    // and duplicate cache. Keep both to the node's own frames (after Eric-AirportItlwm ec4f566e).
+#ifdef AIRPORT_WCL
+    if (ic->ic_rx_sender_check && ic->ic_opmode == IEEE80211_M_STA)
+        fromNode = type != IEEE80211_FC0_TYPE_CTL && IEEE80211_ADDR_EQ(wh->i_addr2, ni->ni_macaddr);
+#endif
+
     /* duplicate detection (see 9.2.9) */
-    if (ieee80211_has_seq(wh) &&
+    if (fromNode && ieee80211_has_seq(wh) &&
         ic->ic_state != IEEE80211_S_SCAN) {
         nrxseq = letoh16(*(u_int16_t *)wh->i_seq) >>
         IEEE80211_SEQ_SEQ_SHIFT;
@@ -441,7 +449,7 @@ ieee80211_inputm(struct _ifnet *ifp, mbuf_t m, struct ieee80211_node *ni,
         }
         *orxseq = nrxseq;
     }
-    if (ic->ic_state > IEEE80211_S_SCAN) {
+    if (fromNode && ic->ic_state > IEEE80211_S_SCAN) {
         ni->ni_rssi = rxi->rxi_rssi;
         ni->ni_rstamp = rxi->rxi_tstamp;
         ni->ni_inact = 0;

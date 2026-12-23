@@ -908,6 +908,10 @@ enum : uint32_t {
     kItlAuditEthWin = 0x100, kItlAuditRoam = 0x200, kItlAuditDemandWin = 0x400, kItlAuditNekoRx = 0x800,
     kItlAuditNekoBssid = 0x1000, kItlAuditNekoRoc = 0x2000, kItlAuditPsmDcm = 0x4000, kItlAuditAwOwn = 0x8000,
     kItlAuditHybrid = 0x10000, kItlAuditPsmIdle = 0x20000,
+    // wifi-next-20261223, all off by default: restart after a hardware-error stop, RSSI/duplicate state only from the
+    // node's own frames, missed beacons only for the station's link, RX reorder deadline not pushed back by new frames.
+    kItlAuditHwErrRestart = 0x40000, kItlAuditRxSender = 0x80000, kItlAuditBmissLink = 0x100000,
+    kItlAuditReorderDeadline = 0x200000,
     kItlAuditDefault = kItlAuditSleepGuard | kItlAuditPollFix | kItlAuditRxTrim,
 };
 static uint32_t itlAudit = kItlAuditDefault;
@@ -2333,6 +2337,7 @@ IOReturn ItlIwx::enable(IONetworkInterface *netif)
     }
     ifp->if_flags |= IFF_UP;
     com.sc_init_retried = 0;
+    com.sc_hw_err_final = false;   // switching Wi-Fi on again may retry after overheating
     itlWakeTrace("enable sleeping %d nekovar %u/%u audit 0x%x", int(itlSystemSleeping), itlNekoVar, itlNekoVarAsked, itlAuditBits());
     iwx_activate(&com, DVACT_RESUME);
     iwx_activate(&com, DVACT_WAKEUP);
@@ -7089,8 +7094,10 @@ iwx_reorder_timer_expired(void *arg)
          * pointing to the first unexpired frame - modify reorder timeout
          * accordingly.
          */
-        timeout_add_usec(&buf->reorder_timer,
-                         RX_REORDER_BUF_TIMEOUT_MQ_USEC);
+        int usec = RX_REORDER_BUF_TIMEOUT_MQ_USEC;
+        if (itlAuditBits() & kItlAuditReorderDeadline)       // only what is left of the first frame's wait
+            usec = ItlRx::reorderRemainingUsec(now, expiry, usec);
+        timeout_add_usec(&buf->reorder_timer, usec);
     }
     
     splx(s);
@@ -17555,8 +17562,11 @@ iwx_release_frames(struct iwx_softc *sc, struct ieee80211_node *ni,
 
 set_timer:
     if (reorder_buf->num_stored && !reorder_buf->removed) {
-        timeout_add_usec(&reorder_buf->reorder_timer,
-            RX_REORDER_BUF_TIMEOUT_MQ_USEC);
+        // A pending timer is never later than the oldest stored frame's deadline: new frames must not push it back
+        // (after Eric-AirportItlwm 2892332a).
+        if (!(itlAuditBits() & kItlAuditReorderDeadline) || !timeout_pending(&reorder_buf->reorder_timer))
+            timeout_add_usec(&reorder_buf->reorder_timer,
+                RX_REORDER_BUF_TIMEOUT_MQ_USEC);
     } else
         timeout_del(&reorder_buf->reorder_timer);
 }
@@ -18907,6 +18917,12 @@ iwx_rx_bmiss(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
     //    bus_dmamap_sync(sc->sc_dmat, data->map, sizeof(*pkt),
     //        sizeof(*mbn), BUS_DMASYNC_POSTREAD);
     
+    // From version 4 the first word is a firmware link ID: AWDL's link must not start the station's AP check
+    // (after Eric-AirportItlwm bd64a64e).
+    if ((itlAuditBits() & kItlAuditBmissLink) && iwx_use_mld_api(sc) && ic->ic_bss &&
+        iwx_lookup_notif_ver(sc, IWX_LEGACY_GROUP, IWX_MISSED_BEACONS_NOTIFICATION) == 4 &&
+        le32toh(mbn->mac_id) != ((struct iwx_node *)ic->ic_bss)->in_mld_link_id)
+        return;
     missed = le32toh(mbn->consec_missed_beacons_since_last_rx);
     if (missed > itlPerf.bmissMaxConsec)
         itlPerf.bmissMaxConsec = missed;
@@ -34617,6 +34633,7 @@ iwx_init(struct _ifnet *ifp)
     }
     sc->sc_mld_txq_pending = 0;
     sc->sc_mld_txq_failed = 0;
+    sc->sc_hw_err_final = false;
     /* A firmware restart drops every key with its station. */
     memset(sc->sc_mld_key_flags, 0, sizeof(sc->sc_mld_key_flags));
 
@@ -35985,6 +36002,7 @@ sc->sc_uc.uc_lmac_error_event_table[0] = le32toh(
                        "stopping device\n",
                        DEVNAME(sc), IWX_NOTIF_FITS(pkt, struct iwx_ct_kill_notif) ? le16toh(notif->temperature) : 0);
                 sc->sc_flags |= IWX_FLAG_HW_ERR;
+                sc->sc_hw_err_final = true;      // overheated: stay stopped
                 { itlFwNoteRestart(5); task_add(systq, &sc->init_task); }
                 break;
             }
@@ -38694,6 +38712,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         ic->ic_wpa3 = PE_parse_boot_argn("-itlwmwpa3", &dummy, sizeof(dummy));
 #ifdef AIRPORT_WCL
         ic->ic_roam_reconnect = itlAuditBits() & kItlAuditRoam;   // wifiperf3 0x200
+        ic->ic_rx_sender_check = itlAuditBits() & kItlAuditRxSender;
 #endif
         timeout_set(&mccProbeTimer, mccProbeTimeout, sc);
         timeout_set(&rfkillPollTimer, rfkillPollTimeout, sc);
@@ -39499,6 +39518,15 @@ iwx_init_task(void *arg1)
     int s = splnet();
     int generation = sc->sc_generation;
     int fatal = (sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_RFKILL));
+    // The MLD paths set IWX_FLAG_HW_ERR to ask for a reset after an ambiguous command, but a stop alone left Wi-Fi off.
+    // Restart instead, except when overheated or after three restarts in a minute (after Eric-AirportItlwm b623eef2).
+    if (itlAuditBits() & kItlAuditHwErrRestart) {
+        fatal = (sc->sc_flags & IWX_FLAG_RFKILL) || sc->sc_hw_err_final;
+        if (!fatal && (sc->sc_flags & IWX_FLAG_HW_ERR) && (ifp->if_flags & IFF_UP)) {
+            fatal = !sc->sc_hw_err_budget.take(awdlUptimeUS() / 1000000);
+            XYLog("%s: hardware-error stop, %s\n", DEVNAME(sc), fatal ? "not restarting" : "restarting");
+        }
+    }
     
     //    rw_enter_write(&sc->ioctl_rwl);
     if (generation != sc->sc_generation) {
