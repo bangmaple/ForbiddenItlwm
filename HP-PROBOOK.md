@@ -11,6 +11,8 @@ The wide-band HFP code is ported from mor3a/ForbiddenItlwmEnhanced (commit 88c6b
 
 ## Base
 
+Since 0.7.15 the tree also holds the changes of upstream `next-release` `32f39920` (one squashed commit, not a git merge).
+
 Upstream `retropineaple/ForbiddenItlwm` commit `235714b` ("Prepare 0.8.0-alpha.1"), merged into this branch. Before that
 the branch sat on `d11dfc9` (0.7.0-beta.4) and carried BTLEAdvFixup 0.9.14d3/d4 (wide-band HFP); that code is still in the
 history before the merge commit but is not in the tree any more, because it conflicts with upstream 0.9.14's own software IRK
@@ -35,6 +37,8 @@ resolver (BTLEAdvFixup in this tree is upstream's). ForbiddenItlwm here is versi
 | 0.7.12 hybridpeer | `debug.itl_hybrid_peer` (off by default): bit 0 shared-first for a peer on the station's channel, bit 1 a 5 GHz own channel for the GO | Same-network AirDrop stayed on the slow GO |
 | 0.7.13 hybridgap | A GO that is already up moves to the shared listener at a 1 s unicast gap; writing the sysctl re-judges at once | 0.7.12 only switched back within 15 s of the up-switch, so it never engaged |
 | 0.7.14 hybridgap | `debug.itl_hybrid_peer` is 1 at every boot | Makes the tested setting permanent |
+| 0.7.15 upstream merge | Upstream `next-release` 32f39920 merged (AirDrop stall timeline rate change, `-itlwmamsdutx` off), TLC counters and AirDrop changes kept | Take upstream fixes |
+| 0.7.16 wifi-next | `itlaudit` bits 0x40000 (restart after firmware failure, max 3 per 60 s), 0x80000 (RSSI from the connected AP only), 0x100000 (missed-beacon link number), 0x200000 (keep first lost-frame deadline); key/security calls return not-ready while stopping | Fixes taken from the ideas in Ersiter/Eric-AirportItlwm (GPL-2.0) |
 
 0.7.4 to 0.7.9 are fixes derived from firmware crash records and Linux iwlmld/iwlmvm behaviour; each commit message says what is proven and what is not.
 
@@ -42,7 +46,13 @@ resolver (BTLEAdvFixup in this tree is upstream's). ForbiddenItlwm here is versi
 
 | Kext | Version | Binary sha256 |
 |---|---|---|
-| ForbiddenItlwm.kext | 0.7.14 `hybridgap` (installed and loaded) | `cdfb468ee1232ebb9030743488970f9b05e91809fa23251de42e5a479503fb62` |
+| ForbiddenItlwm.kext | 0.7.15 upstream merge (**installed**) | `8f6465984b111045efe72f76abf1675cbc13276be6f2c3e05afbc9d48447a342` |
+| ForbiddenItlwm.kext | 0.7.16 `wifi-next` (**staged only, never run on hardware**) | `f445bc32822d576c368f2f438c7bbc0664275f51964b88267763bfc8de7db353` |
+
+0.7.15: booting, sleep and AirDrop have no written test result; host tests fail 7 of 200 steps, the same as before the merge.
+0.7.16: host tests fail 7 of 201 steps, the same as before; `tests/wifi_next.py` passes.
+The `itlaudit` bits of 0.7.16 are not in `docs/BOOT-FLAGS.md`.
+0.7.14 (previously installed): `cdfb468ee1232ebb9030743488970f9b05e91809fa23251de42e5a479503fb62`.
 
 Status of the AirDrop work (0.7.10 to 0.7.14):
 
