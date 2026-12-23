@@ -197,6 +197,8 @@ static void iwx_bz_record_pci_irq_mode(struct iwx_softc *sc, bool before_fw)
 #include <AWDLInfraRecover33.hpp>
 #include <AWDLActivity34.hpp>
 #include <AWDLSchedRestart.hpp>
+#include <BssAmsdu.hpp>
+#include <net/if_llc.h>
 #include <AWDLSlotDiag.hpp>
 #include <AWDLFrameDump.hpp>
 #include <AWDLBaTxRules.hpp>
@@ -802,6 +804,13 @@ static constexpr uint16_t kAwdlAmsduTxMaxMpdu = uint16_t(ItlAWDL::kAmsduBaseline
 // first two segment lengths, queue): if the firmware still rejects one, ITLAWDLAmsduTx shows what it was given.
 static uint32_t awdlAmsduTxLastLen, awdlAmsduTxLastOffload, awdlAmsduTxLastTb1, awdlAmsduTxLastSegs,
     awdlAmsduTxLastSeg0, awdlAmsduTxLastSeg1, awdlAmsduTxLastQueue;
+// -itlwmamsdutx (issue #152): opt-in TX A-MSDU on the BSS station link (AX200/AX201/AX210/AX211/MLD).
+// Off by default: TLC max_mpdu_len stays 0, BA queues keep default DMA maps, and _iwx_start_task calls
+// ieee80211_encap directly with zero behavior change.
+static bool bssAmsduTx;
+static uint32_t bssAmsduTxSent, bssAmsduTxSubframes, bssAmsduTxMaxSubf, bssAmsduTxLastLen,
+    bssAmsduTxTlcUpdates, bssAmsduTxTlcSize, bssAmsduTxTlcTids, bssAmsduTxPeerMaxMpdu,
+    bssAmsduTxMapSize, bssAmsduTxMapFallback, bssAmsduTxMapBudget;
 // The station's receive Block Ack sessions (sc_rx_ba_sessions, mirrored for ITLRxBaSessions): the firmware's
 // receive sessions are one pool for the station and every AWDL peer, so the key shows them side by side.
 static uint32_t itlStationRxBa;
@@ -6060,6 +6069,7 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
     bool staMgmtQueueActive = false;
     int busyStationQueue = 0;
     bool fwQueueEnabled = false;
+    bool bssAmsduBig = false;
     const int enableGen = sc->sc_generation;
     int fwqid;
     uint32_t wr_idx;
@@ -6136,15 +6146,44 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
     ring->cmd = (struct iwx_device_cmd*)ring->cmd_dma.vaddr;
 
     paddr = ring->cmd_dma.paddr;
+    bssAmsduBig = bssAmsduTx && stationId == IWX_STATION_ID && tid != IWX_MGMT_TID;
+    ring->map_size = bssAmsduBig ? ItlBssAmsdu::kBaMapSize : 0;
+#ifdef AIRPORT_VTD
+    // Every packet map is carved from the 32 MB pool AWDL's queues share: 12 KB ones only while enough stays free.
+    if (bssAmsduBig && !ItlBssAmsdu::bigMapsFit(sc->sc_dmat->freeBytes(), uint32_t(ring->ring_count))) {
+        bssAmsduBig = false;
+        ring->map_size = ItlBssAmsdu::kMaxBodyDefault;
+        bssAmsduTxMapSize = ring->map_size;
+        ++bssAmsduTxMapBudget;
+    }
+#endif
     for (i = 0; i < ring->ring_count; i++) {
         struct iwx_tx_data *data = &ring->data[i];
 
         data->cmd_paddr = paddr;
         paddr += sizeof(struct iwx_device_cmd);
         failureStage = "packet-map";
-        err = bus_dmamap_create(sc->sc_dmat, MCLBYTES,
-                                IWX_TFH_NUM_TBS - 2, MCLBYTES, 0, BUS_DMA_NOWAIT,
-                                &data->map);
+        if (bssAmsduBig) {
+            err = bus_dmamap_create(sc->sc_dmat, ItlBssAmsdu::kBaMapSize,
+                                    IWX_TFH_NUM_TBS - 2, ItlBssAmsdu::kBaMapSize, 0, BUS_DMA_NOWAIT,
+                                    &data->map);
+            if (err) {
+                err = bus_dmamap_create(sc->sc_dmat, MCLBYTES,
+                                        IWX_TFH_NUM_TBS - 2, MCLBYTES, 0, BUS_DMA_NOWAIT,
+                                        &data->map);
+                if (!err) {
+                    // One small buffer limits the whole ring, so the remaining slots take small ones too.
+                    bssAmsduBig = false;
+                    ring->map_size = ItlBssAmsdu::kMaxBodyDefault;
+                    bssAmsduTxMapSize = ring->map_size;
+                    ++bssAmsduTxMapFallback;
+                }
+            }
+        } else {
+            err = bus_dmamap_create(sc->sc_dmat, MCLBYTES,
+                                    IWX_TFH_NUM_TBS - 2, MCLBYTES, 0, BUS_DMA_NOWAIT,
+                                    &data->map);
+        }
         if (err) {
             XYLog("%s: could not create TX buf DMA map\n",
                   DEVNAME(sc));
@@ -6152,6 +6191,8 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
             goto fail;
         }
     }
+    if (bssAmsduBig)
+        bssAmsduTxMapSize = ring->map_size;
     if (mld) {
         struct iwx_mld_txq_cfg_cmd mld_cmd = {};
         if (!iwx_mld_build_txq_add(&mld_cmd, uint32_t(stationId), uint32_t(tid),
@@ -9064,6 +9105,21 @@ static bool itlLogSerialize(void *target, void *, OSSerialize *serializer)
     data->release();
     return ok;
 }
+static bool bssAmsduTxSerialize(void *, void *, OSSerialize *serializer)
+{
+    char buf[320];
+    snprintf(buf, sizeof(buf),
+             "enabled=%u tlcSize=%u tlcTids=0x%x tlcUpdates=%u peerMaxMpdu=%u mapSize=%u mapFallback=%u mapBudget=%u sent=%u subframes=%u maxSubf=%u lastLen=%u",
+             bssAmsduTx ? 1U : 0U, bssAmsduTxTlcSize, bssAmsduTxTlcTids, bssAmsduTxTlcUpdates,
+             bssAmsduTxPeerMaxMpdu, bssAmsduTxMapSize, bssAmsduTxMapFallback, bssAmsduTxMapBudget,
+             bssAmsduTxSent, bssAmsduTxSubframes, bssAmsduTxMaxSubf, bssAmsduTxLastLen);
+    OSString *str = OSString::withCString(buf);
+    if (!str)
+        return false;
+    const bool ok = str->serialize(serializer);
+    str->release();
+    return ok;
+}
 // Only bounded probe lifecycle messages enter this ring. Busy RX traffic must
 // not erase the one-shot result before userspace can inspect it after boot.
 static char awdlTxLines[128][160];
@@ -10514,9 +10570,10 @@ static void awdlSlotDiagPublish()
 static bool awdlSchedKeepalive;   // -itlschedkeepalive, see awdlPeerOnOurChannel
 static uint64_t awdlKeepaliveLastPresentUS;
 static uint32_t awdlSync149Sent, awdlSync149Present, awdlKeepaliveSends;
-// The firmware's rate-control choices for AWDL peer stations (TLC update notifications), for the timeline and
-// ITLAWDLPeerTlc: which width and rate the card picked for the peer, and how often it changed its mind.
-static uint32_t awdlTlcUpdates, awdlTlcPublished, awdlTlcTo80, awdlTlcFrom80, awdlTlcLastRate, awdlTlcSlot0Rate;
+// The firmware's rate-control update notifications for AWDL peer stations, for ITLAWDLPeerTlc and the timeline's tlc
+// count. They don't follow every change: the last one can say 20 MHz while the block-ack reports show 80, so the
+// timeline's tw and tr come from those reports (awdlCoexBaTxLastRate) instead.
+static uint32_t awdlTlcUpdates, awdlTlcPublished, awdlTlcTo80, awdlTlcFrom80, awdlTlcLastRate;
 static uint8_t awdlTlcLastSta = 0xff;
 static uint32_t awdlTlcWidthMHz(uint32_t rate)
 {
@@ -10557,7 +10614,7 @@ static void awdlTimelineFormat(const ItlAWDL::StallTimeline::Entry *const *entri
                       e.delta[T::kSync], e.delta[T::kSyncPresent], e.delta[T::kKeepalive], e.delta[T::kAf149],
                       e.delta[T::kAf6], e.delta[T::kRx80], e.delta[T::kTlcUpdates],
                       e.state[T::kBaTxState], e.state[T::kQueued], e.state[T::kAggQueued], e.state[T::kPlanSlots], e.state[T::kPlanVersion], e.state[T::kPeer],
-                      e.state[T::kTlcWidth], e.state[T::kTlcRate]);
+                      e.state[T::kSentWidth], e.state[T::kSentRate]);
     }
 }
 
@@ -10588,6 +10645,10 @@ static void awdlTimelineSample(struct iwx_softc *sc)
             for (unsigned i = 0; i < 16; ++i)
                 planSlots += awdlCoexChannel && plan[i] == awdlCoexChannel ? 1 : 0;
     }
+    // The rate of the newest block-ack report, only for a second that had one.
+    static uint32_t ratedNotifs;
+    const uint32_t sentRate = awdlCoexBaTxNotifs != ratedNotifs ? awdlCoexBaTxLastRate : 0;
+    ratedNotifs = awdlCoexBaTxNotifs;
     const uint32_t states[T::kStates] = {
         uint32_t(awdlPeer.txState),
         awdlCoexQueue >= 0 ? uint32_t(sc->txq[awdlCoexQueue].queued) : 0,
@@ -10595,8 +10656,8 @@ static void awdlTimelineSample(struct iwx_softc *sc)
         version & 0xffff,
         awdlPeer.added ? 1U : 0U,
         awdlPeer.txQueue >= 0 && awdlPeer.txQueue < int(nitems(sc->txq)) ? uint32_t(sc->txq[awdlPeer.txQueue].queued) : 0,
-        awdlTlcWidthMHz(awdlTlcSlot0Rate),
-        awdlTlcRateCode(awdlTlcSlot0Rate),
+        awdlTlcWidthMHz(sentRate),
+        awdlTlcRateCode(sentRate),
     };
     auto *root = IORegistryEntry::getRegistryRoot();
     const T::Entry *list[T::kCaptureLen];
@@ -10625,7 +10686,7 @@ static void awdlTimelineSample(struct iwx_softc *sc)
         awdlTlcPublished = awdlTlcUpdates;
         const uint32_t rate = awdlTlcLastRate;
         char t[160];
-        snprintf(t, sizeof(t), "updates %u, to 80 MHz %u, from 80 MHz %u; last station %u width %u rate %u (0x%x)",
+        snprintf(t, sizeof(t), "updates %u, to 80 MHz %u, from 80 MHz %u; last notified: station %u width %u rate %u (0x%x)",
                  awdlTlcUpdates, awdlTlcTo80, awdlTlcFrom80, awdlTlcLastSta, awdlTlcWidthMHz(rate), awdlTlcRateCode(rate), rate);
         root->setProperty("ITLAWDLPeerTlc", t);
     }
@@ -14224,8 +14285,6 @@ awdlCoexBaRemovePeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer)
         return 0;
     const int gen = sc->sc_generation;
     awdlPeer.added = false;
-    if (&awdlPeer == &awdlPeers[0])
-        awdlTlcSlot0Rate = 0;
     awdlPeer.accepted = false;
     awdlPeer.queueAllocPending = false;
     awdlPeer.pause.paused = false;
@@ -15359,7 +15418,6 @@ awdlCoexBaHandle(struct iwx_softc *sc)
     awdlPeerSlotsUsable = ItlAWDL::usablePeerSlots(awdlCoexMultiPeer, unsigned(sc->sc_capa_num_stations));
     if (awdlCoexBaGen != gen) {
         awdlCoexBaGen = gen;
-        awdlTlcSlot0Rate = 0;
         for (unsigned i = 0; i < ItlAWDL::kMaxPeerSlots; ++i) {
             ItlAWDL::PeerSlot &awdlPeer = awdlPeers[i];
             awdlPeer.station = ItlAWDL::stationForSlot(i);
@@ -21469,7 +21527,11 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
     totlen = mbuf_pkthdr_len(m);
     
     offload_assist = itlTxOffloadHeader(hdrlen);
-    if (awdlAmsduFrame) {
+    const bool bssAmsduFrame = bssAmsduTx && monitorQueue < 0 &&
+        type == IEEE80211_FC0_TYPE_DATA && ieee80211_has_qos(wh) &&
+        (ieee80211_get_qos(wh) & IEEE80211_QOS_AMSDU);
+    const bool isAmsduFrame = awdlAmsduFrame || bssAmsduFrame;
+    if (isAmsduFrame) {
         // A-MSDU subheaders provide alignment; Linux omits MAC-header padding.
         offload_assist &= ~IWX_TX_CMD_OFFLD_PAD;
         offload_assist |= IWX_TX_CMD_OFFLD_AMSDU;
@@ -21561,13 +21623,15 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
         DPRINTF(("%s: TB0 crosses 32bit boundary\n", __func__));
     const unsigned commandTbLength = sizeof(struct iwx_cmd_header) +
         cmd_size + hdrlen - IWX_FIRST_TB_SIZE;
-    desc->tbs[1].tb_len = htole16(awdlAmsduFrame ? commandTbLength : _ALIGN(commandTbLength, 4));
+    desc->tbs[1].tb_len = htole16(isAmsduFrame ? commandTbLength : _ALIGN(commandTbLength, 4));
     paddr = htole64(data->cmd_paddr + IWX_FIRST_TB_SIZE);
     memcpy(&desc->tbs[1].addr, &paddr, sizeof(paddr));
     
     if (data->cmd_paddr >> 32 != (data->cmd_paddr + le32toh(desc->tbs[1].tb_len)) >> 32)
         DPRINTF(("%s: TB1 crosses 32bit boundary\n", __func__));
     
+    if (bssAmsduFrame)
+        bssAmsduTxLastLen = uint32_t(totlen);
     if (awdlAmsduFrame) {
         awdlAmsduTxLastLen = totlen;
         awdlAmsduTxLastOffload = offload_assist;
@@ -24750,6 +24814,20 @@ iwx_rs_init(struct iwx_softc *sc, struct iwx_node *in, bool update)
             cfg_cmd.sgi_ch_width_supp |= (1 << IWX_TLC_MNG_CH_WIDTH_160MHZ);
         }
     }
+    if (bssAmsduTx && isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_CSUM_SUPPORT)) {
+        const uint16_t maxMpdu = ItlBssAmsdu::peerMaxMpdu(
+            (ni->ni_flags & IEEE80211_NODE_VHT) != 0, ni->ni_vht_peer_max_mpdu,
+            (ni->ni_flags & IEEE80211_NODE_HT) != 0,
+            (ni->ni_htcaps & IEEE80211_HTCAP_AMSDU7935) != 0);
+        cfg_cmd.max_mpdu_len = htole16(maxMpdu);
+        bssAmsduTxPeerMaxMpdu = maxMpdu;
+    }
+    if (!update) {
+        sc->sc_amsdu_size = 0;
+        sc->sc_amsdu_tids = 0;
+        bssAmsduTxTlcSize = 0;
+        bssAmsduTxTlcTids = 0;
+    }
 
 send:
     cmd_id = iwx_cmd_id(IWX_TLC_MNG_CONFIG_CMD, IWX_DATA_PATH_GROUP, 0);
@@ -24924,7 +25002,7 @@ iwx_rs_update(struct iwx_softc *sc, struct iwx_tlc_update_notif *notif)
     uint8_t notifver;
     uint32_t format;
 
-    // An AWDL peer station's rate, kept for the timeline. The rate itself stays the firmware's business.
+    // An AWDL peer station's rate, kept for ITLAWDLPeerTlc. The rate itself stays the firmware's business.
     if (notif->sta_id != IWX_STATION_ID && (le32toh(notif->flags) & IWX_TLC_NOTIF_FLAG_RATE)) {
         uint32_t rate = le32toh(notif->rate);
         const uint8_t ver = iwx_lookup_notif_ver(sc, IWX_DATA_PATH_GROUP, IWX_TLC_MNG_UPDATE_NOTIF);
@@ -24937,8 +25015,6 @@ iwx_rs_update(struct iwx_softc *sc, struct iwx_tlc_update_notif *notif)
         ++awdlTlcUpdates;
         awdlTlcLastRate = rate;
         awdlTlcLastSta = uint8_t(notif->sta_id);
-        if (awdlPeers[0].added && awdlPeers[0].station == notif->sta_id)
-            awdlTlcSlot0Rate = rate;
     }
     // -itlawdlamsdutx: an AWDL peer station's A-MSDU limits, kept per slot. The AMSDU bit is handled apart from the
     // RATE bit (an update may carry either); the station's rate itself stays the firmware's business, as before.
@@ -24955,6 +25031,16 @@ iwx_rs_update(struct iwx_softc *sc, struct iwx_tlc_update_notif *notif)
                 ++awdlAmsduTxTlcUnmatched;
         }
         return;
+    }
+    if (bssAmsduTx && notif->sta_id == IWX_STATION_ID &&
+        (le32toh(notif->flags) & IWX_TLC_NOTIF_FLAG_AMSDU)) {
+        const uint32_t tids = le32toh(notif->amsdu_enabled);
+        const uint32_t size = tids ? le32toh(notif->amsdu_size) : 0;
+        sc->sc_amsdu_size = uint16_t(MIN(size, 0xffffU));
+        sc->sc_amsdu_tids = uint16_t(size ? (tids & 0xffU) : 0U);
+        bssAmsduTxTlcSize = sc->sc_amsdu_size;
+        bssAmsduTxTlcTids = sc->sc_amsdu_tids;
+        ++bssAmsduTxTlcUpdates;
     }
     if (notif->sta_id != IWX_STATION_ID) {
         ++itlPerf.tlcNotifOtherSta;
@@ -32088,7 +32174,6 @@ awdlCoexListener(struct iwx_softc *sc, bool add)
         // Every slot's station went with it. (This also stands in for awdlCoexBaHandle's own generation reset,
         // which then doesn't run, so each slot's station number is set here too.)
         awdlCoexBaGen = sc->sc_generation;
-        awdlTlcSlot0Rate = 0;
         for (unsigned i = 0; i < ItlAWDL::kMaxPeerSlots; ++i) {
             ItlAWDL::PeerSlot &awdlPeer = awdlPeers[i];
             awdlPeer.station = ItlAWDL::stationForSlot(i);
@@ -34650,6 +34735,164 @@ iwx_init(struct _ifnet *ifp)
     return 0;
 }
 
+mbuf_t ItlIwx::
+iwx_encap_amsdu(struct iwx_softc *sc, struct _ifnet *ifp, mbuf_t m,
+                struct ieee80211_node **pni, int *nsubf)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct ether_header eh, eh2;
+    struct ieee80211_node *ni;
+    struct ieee80211_frame *wh;
+    uint8_t hbuf[64], sb[3 + sizeof(struct ether_header) + LLC_SNAPFRAMELEN];
+    size_t hdrlen, body, total, maxlen;
+    mbuf_t last = NULL;
+    int tid, n = 1;
+#ifndef AIRPORT_VTD
+    int chainSegs = 0;
+#endif
+
+    *nsubf = 1;
+    if (!bssAmsduTx || ic->ic_opmode != IEEE80211_M_STA ||
+        !sc->sc_amsdu_size || !sc->sc_amsdu_tids ||
+        mbuf_pkthdr_len(m) < sizeof(eh))
+        return ieee80211_encap(ifp, m, pni);
+    mbuf_copydata(m, 0, sizeof(eh), &eh);
+    if (ETHER_IS_MULTICAST(eh.ether_dhost) || eh.ether_type == htons(ETHERTYPE_PAE))
+        return ieee80211_encap(ifp, m, pni);
+
+    m = ieee80211_encap(ifp, m, pni);
+    if (m == NULL)
+        return NULL;
+    ni = *pni;
+    if (!ni || ni != ic->ic_bss)
+        return m;
+    wh = mtod(m, struct ieee80211_frame *);
+    if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) != IEEE80211_FC0_TYPE_DATA ||
+        !ieee80211_has_qos(wh) || ieee80211_has_addr4(wh))
+        return m;
+    tid = ieee80211_get_qos(wh) & IEEE80211_QOS_TID;
+    if (tid >= IWX_MAX_TID_COUNT ||
+        !(sc->sc_amsdu_tids & (1U << tid)) ||
+        ni->ni_tx_ba[tid].ba_state != IEEE80211_BA_AGREED ||
+        sc->sc_tid_data[tid].qid == 0 ||
+        sc->sc_tid_data[tid].qid == IWX_INVALID_QUEUE ||
+        sc->sc_tid_data[tid].qid >= nitems(sc->txq))
+        return m;
+    const bool isProtected = (wh->i_fc[1] & IEEE80211_FC1_PROTECTED) != 0;
+    if (isProtected) {
+        struct ieee80211_key *k = ieee80211_get_txkey(ic, wh, ni);
+        if (!k || k->k_cipher != IEEE80211_CIPHER_CCMP)
+            return m;
+    }
+    hdrlen = ieee80211_get_hdrlen(wh);
+    if (hdrlen + sizeof(eh) > sizeof(hbuf) || mbuf_pkthdr_len(m) <= hdrlen)
+        return m;
+    const uint16_t peerMpdu = ItlBssAmsdu::peerMaxMpdu(
+        (ni->ni_flags & IEEE80211_NODE_VHT) != 0, ni->ni_vht_peer_max_mpdu,
+        (ni->ni_flags & IEEE80211_NODE_HT) != 0,
+        (ni->ni_htcaps & IEEE80211_HTCAP_AMSDU7935) != 0);
+    const struct iwx_tx_ring *ring = &sc->txq[sc->sc_tid_data[tid].qid];
+    maxlen = ItlBssAmsdu::maxBodyLength(sc->sc_amsdu_size, peerMpdu, hdrlen, isProtected, ring->map_size);
+    body = mbuf_pkthdr_len(m) - hdrlen;
+    if (body > 0xffffU)
+        return m;
+    total = sizeof(eh) + body;
+    if (total >= maxlen)
+        return m;
+#ifndef AIRPORT_VTD
+    for (mbuf_t cur = m; cur; cur = mbuf_next(cur))
+        ++chainSegs;
+#endif
+
+    while (n < int(ItlBssAmsdu::kMaxSubframes)) {
+        mbuf_t nx = ifq_dequeue(&ifp->if_snd);
+        size_t len2, pad = 0, sublen = 0;
+
+        if (!nx)
+            break;
+        len2 = mbuf_pkthdr_len(nx);
+        if (len2 < sizeof(eh2) || !(mbuf_flags(nx) & MBUF_PKTHDR)) {
+            ifp->if_snd.queue->lockPrepend(nx);
+            break;
+        }
+        mbuf_copydata(nx, 0, sizeof(eh2), &eh2);
+        if (ETHER_IS_MULTICAST(eh2.ether_dhost) || eh2.ether_type == htons(ETHERTYPE_PAE) ||
+            ieee80211_classify(ic, nx) != tid ||
+            !ItlBssAmsdu::nextSubframeFits(total, len2, maxlen, &pad, &sublen)) {
+            ifp->if_snd.queue->lockPrepend(nx);
+            break;
+        }
+#ifndef AIRPORT_VTD
+        int nxSegs = 0;
+        for (mbuf_t cur = nx; cur; cur = mbuf_next(cur))
+            ++nxSegs;
+        if (chainSegs + nxSegs + 2 > IWX_TFH_NUM_TBS - 2) {
+            ifp->if_snd.queue->lockPrepend(nx);
+            break;
+        }
+#endif
+        if (n == 1) {
+            struct ieee80211_qosframe *qwh = (struct ieee80211_qosframe *)hbuf;
+            uint16_t blen = htons(uint16_t(body));
+            mbuf_copydata(m, 0, hdrlen, hbuf);
+            qwh->i_qos[0] |= IEEE80211_QOS_AMSDU;
+            IEEE80211_ADDR_COPY(qwh->i_addr3, ni->ni_bssid);
+            memcpy(hbuf + hdrlen, eh.ether_dhost, ETHER_ADDR_LEN);
+            memcpy(hbuf + hdrlen + ETHER_ADDR_LEN, eh.ether_shost, ETHER_ADDR_LEN);
+            memcpy(hbuf + hdrlen + 2 * ETHER_ADDR_LEN, &blen, 2);
+            mbuf_adj(m, int(hdrlen));
+            if (mbuf_prepend(&m, hdrlen + sizeof(eh), MBUF_DONTWAIT) != 0 || !m ||
+                mbuf_copyback(m, 0, hdrlen + sizeof(eh), hbuf, MBUF_DONTWAIT) != 0) {
+                ifp->if_snd.queue->lockPrepend(nx);
+                if (m)
+                    mbuf_freem(m);
+                ieee80211_release_node(ic, ni);
+                *pni = NULL;
+                return NULL;
+            }
+            last = m;
+            while (mbuf_next(last))
+                last = mbuf_next(last);
+        }
+#if NBPFILTER > 0
+        if (ifp->if_bpf != NULL)
+            bpf_mtap(ifp->if_bpf, nx, BPF_DIRECTION_OUT);
+#endif
+        if (mbuf_prepend(&nx, LLC_SNAPFRAMELEN + pad, MBUF_DONTWAIT) != 0 || !nx) {
+            if (nx)
+                mbuf_freem(nx);
+            if (ifp->netStat)
+                ifp->netStat->outputErrors++;
+            break;
+        }
+        const size_t prefixLen = ItlBssAmsdu::writeSubframePrefix(
+            sb, pad, eh2.ether_dhost, eh2.ether_shost, eh2.ether_type, len2 - sizeof(eh2));
+        if (mbuf_copyback(nx, 0, prefixLen, sb, MBUF_DONTWAIT) != 0) {
+            mbuf_freem(nx);
+            if (ifp->netStat)
+                ifp->netStat->outputErrors++;
+            break;
+        }
+        mbuf_setnext(last, nx);
+        while (mbuf_next(last))
+            last = mbuf_next(last);
+#ifndef AIRPORT_VTD
+        chainSegs += nxSegs + 1;
+#endif
+        total += pad + sublen;
+        n++;
+    }
+    if (n > 1) {
+        mbuf_pkthdr_setlen(m, hdrlen + total);
+        ++bssAmsduTxSent;
+        bssAmsduTxSubframes += uint32_t(n);
+        if (uint32_t(n) > bssAmsduTxMaxSubf)
+            bssAmsduTxMaxSubf = uint32_t(n);
+    }
+    *nsubf = n;
+    return m;
+}
+
 IOReturn ItlIwx::
 _iwx_start_task(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3)
 {
@@ -34661,6 +34904,7 @@ _iwx_start_task(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3
     struct ether_header *eh;
     mbuf_t m;
     int ac = EDCA_AC_BE; /* XXX */
+    int nsubf;
 
     if (iwx_mld_api(sc) && (sc->sc_mld_key_pending || sc->sc_mld_key_error)) {
         ifq_set_oactive(&ifp->if_snd);
@@ -34673,6 +34917,7 @@ _iwx_start_task(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3
     }
     
     for (;;) {
+        nsubf = 1;
         /* why isn't this done per-queue? */
         if (!sc->qfullmsk.empty()) {
             ifq_set_oactive(&ifp->if_snd);
@@ -34710,7 +34955,8 @@ _iwx_start_task(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3
         if (ifp->if_bpf != NULL)
             bpf_mtap(ifp->if_bpf, m, BPF_DIRECTION_OUT);
 #endif
-        if ((m = ieee80211_encap(ifp, m, &ni)) == NULL) {
+        if ((m = bssAmsduTx ? that->iwx_encap_amsdu(sc, ifp, m, &ni, &nsubf) :
+                 ieee80211_encap(ifp, m, &ni)) == NULL) {
             ifp->netStat->outputErrors++;
             continue;
         }
@@ -34725,7 +34971,7 @@ _iwx_start_task(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3
             ifp->netStat->outputErrors++;
             continue;
         }
-        ifp->netStat->outputPackets++;
+        ifp->netStat->outputPackets += nsubf;
         
         if (ifp->if_flags & IFF_UP) {
             sc->sc_tx_timer = 15;
@@ -34852,6 +35098,8 @@ iwx_stop(struct _ifnet *ifp)
         IEEE80211_ADDR_COPY(in->in_macaddr, etheranyaddr);
     }
     
+    sc->sc_amsdu_size = 0;
+    sc->sc_amsdu_tids = 0;
     sc->sc_flags &= ~(IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN);
     sc->sc_flags &= ~IWX_FLAG_MAC_ACTIVE;
     sc->sc_flags &= ~IWX_FLAG_BINDING_ACTIVE;
@@ -38450,6 +38698,13 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         timeout_set(&mccProbeTimer, mccProbeTimeout, sc);
         timeout_set(&rfkillPollTimer, rfkillPollTimeout, sc);
         rfkillReportPower = PE_parse_boot_argn("-itlwmrfkillpower", &dummy, sizeof(dummy));
+        bssAmsduTx = PE_parse_boot_argn("-itlwmamsdutx", &dummy, sizeof(dummy));
+        if (bssAmsduTx) {
+            if (OSSerializer *live = OSSerializer::forTarget(nullptr, bssAmsduTxSerialize)) {
+                IORegistryEntry::getRegistryRoot()->setProperty("ITLBssAmsduTx", live);
+                live->release();
+            }
+        }
         awdlCoexIrConcurrentOff = PE_parse_boot_argn("-itlawdlnoirconcurrent", &dummy, sizeof(dummy));
         // wifiperf: read -itlperfdiag/-itltxrate/-itlmldtxagg/-itlmldhe once; ITLInfraPerf is computed when read.
         itlPerfFlagsInit();

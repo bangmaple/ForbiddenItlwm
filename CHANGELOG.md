@@ -2,6 +2,15 @@
 
 **Release names.** `x.y.z-stage.n`: `alpha` releases bring new or untested changes for testers; `beta` releases are tested on the project's hackintosh; `n` counts the builds of one version. `z` counts fixes after a stable release, so it stays 0 until a version is declared stable, and 1.0.0 will be the first stable release. Releases up to 0.5.3 were named `-test1` (now alpha) and `-beta1`.
 
+## Unreleased
+
+**AirDrop & Wi-Fi**
+- **New opt-in flag `-itlwmamsdutx`** ([#152](https://github.com/retropineaple/ForbiddenItlwm/issues/152)): packs up to 8 packets into one frame when the Mac sends over normal Wi-Fi, when the access point and the card's firmware allow it. Off by default; AirDrop is not affected. On Tahoe and Sequoia each Wi-Fi send queue then takes about 3 MB of the driver's 32 MB instead of 1 MB, so a queue gets the larger buffers only while 12 MB stays free after it, and the normal ones otherwise (`mapBudget` in `ITLBssAmsduTx` counts those). The first test build posted in #152 doesn't have this limit.
+- **Diagnostics:** `tw` and `tr` in `tools/compat/awdl_timeline.sh` now show the width and rate AirDrop frames were sent at, from the card's block-ack reports. They came from the firmware's rate notices, which could still say 20 MHz while frames went out at 80.
+
+**Bluetooth**
+- **`-btleadvswirk`: the Filter Accept List commands BTLEAdvFixup adds no longer confuse `bluetoothd`.** The controller's answers to BTLEAdvFixup's own LE Add/Remove Device To Filter Accept List commands reached `bluetoothd`, which then took one of them as the answer to its own next add or remove. They are now turned into a Command Complete for no command (opcode `0x0000`), and their status is checked: an add the controller refuses is no longer recorded as being in the list. BTLEAdvFixup's own commands also go out one at a time (each waits up to 30 ms for the previous answer), so an IRK clear no longer sends up to 16 removes back to back, past the controller's 3-command limit. New counters: `BTLEAdvSwIrkFalSwallowed`, `BTLEAdvSwIrkFalRefused`, `BTLEAdvSwIrkFalExpired`, `BTLEAdvSwIrkFalPaceTimeouts`.
+
 ## 0.8.0-alpha.1
 
 Adds Continuity Camera (`llw0`) across all four macOS builds (tested on Tahoe and Ventura; untested on Sequoia and Sonoma), and AirDrop now works both ways on Ventura 13.7.8 (22H730). Also adds Meteor Lake AX211 (`8086:7E40`, MLD firmware 83) Wi-Fi and AWDL support, Tahoe 26.7.4 (`25G429`) verification, opt-in `-btleadvswirk` software IRK resolution, opt-in `-itlawdlunassoc` unassociated AirDrop, and a 32 MB DMA arena exhaustion fix. **BTLEAdvFixup 0.9.14.**

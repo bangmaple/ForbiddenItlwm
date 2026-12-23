@@ -363,6 +363,7 @@ struct iwx_tx_ring {
 	int			queued;
 	int			cur;
 	int			tail;
+	uint32_t		map_size;	/* smallest TX buffer of the ring's slots (bytes), 0 = default */
 };
 
 #define IWX_RX_MQ_RING_COUNT	512
@@ -881,6 +882,8 @@ struct iwx_softc {
     int sc_uhb_supported;
     /* -itlwm6g: build 6 GHz channels from the UHB profile (needs firmware APIs 58 and 59). */
     int sc_6ghz_enabled;
+    uint16_t sc_amsdu_size;
+    uint16_t sc_amsdu_tids;
 
 #if NBPFILTER > 0
 	caddr_t			sc_drvbpf;
